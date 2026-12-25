@@ -1,5 +1,6 @@
 //! `agora` — command and daemon of agora-mesh. See ARCHITECTURE.md.
 
+mod control;
 mod daemon;
 mod demo;
 mod harness;
@@ -15,14 +16,14 @@ mod testing;
 mod text;
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::net::TcpStream;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
 
-use daemon::{DaemonInfo, Request, Response};
+use control::{Connection, DaemonInfo};
 use state::State;
 
 /// Prints a line. A reader that stops early (`agora status | grep -q ...`) is not an error.
@@ -444,19 +445,13 @@ fn setup(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn read_info() -> Option<DaemonInfo> {
-    serde_json::from_str(&std::fs::read_to_string(DaemonInfo::path()).ok()?).ok()
-}
-
-fn connect() -> Option<(TcpStream, DaemonInfo)> {
-    let info = read_info()?;
-    let stream = TcpStream::connect_timeout(&([127, 0, 0, 1], info.port).into(), Duration::from_secs(2)).ok()?;
-    Some((stream, info))
+fn connect() -> Result<Option<Connection>> {
+    DaemonInfo::read().map_or(Ok(None), |info| Connection::open(&info))
 }
 
 /// Connects to the daemon and starts it first if it is not running.
-fn connect_or_start() -> Result<(TcpStream, DaemonInfo)> {
-    if let Some(c) = connect() {
+fn connect_or_start() -> Result<Connection> {
+    if let Some(c) = connect()? {
         return Ok(c);
     }
     if State::load()?.is_none() {
@@ -474,7 +469,7 @@ fn connect_or_start() -> Result<(TcpStream, DaemonInfo)> {
         .context("starting the daemon")?;
     for _ in 0..100 {
         std::thread::sleep(Duration::from_millis(100));
-        if let Some(c) = connect() {
+        if let Some(c) = connect()? {
             return Ok(c);
         }
     }
@@ -503,13 +498,7 @@ fn keep_std_handles_from_children() {
 fn keep_std_handles_from_children() {}
 
 fn call(cmd: &str, args: &[(&str, String)]) -> Result<()> {
-    let (mut stream, info) = connect_or_start()?;
-    let args: HashMap<String, String> = args.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
-    let req = Request { token: info.token, cmd: cmd.to_string(), args };
-    stream.write_all(format!("{}\n", serde_json::to_string(&req)?).as_bytes())?;
-    let mut line = String::new();
-    BufReader::new(stream).read_line(&mut line)?;
-    let resp: Response = serde_json::from_str(&line).map_err(|_| anyhow!("the daemon gave no valid answer"))?;
+    let resp = connect_or_start()?.request(cmd, args.iter().map(|(k, v)| (k.to_string(), v.clone())).collect())?;
     // Much of what the daemon answers was written on another machine.
     let text = text::clean(&resp.text);
     if resp.ok {
@@ -654,18 +643,16 @@ fn watch(room: &str) -> Result<()> {
 /// the control socket, so it can only reach the daemon that owns this data
 /// directory, never another process that happens to have its old pid.
 fn stop() -> Result<()> {
-    let Some((mut stream, info)) = connect() else {
+    let Some(daemon) = connect()? else {
         // Nothing answers: at most a file left behind by a daemon that died.
         let _ = std::fs::remove_file(DaemonInfo::path());
         say!("The daemon is not running.");
         return Ok(());
     };
-    let req = Request { token: info.token, cmd: "shutdown".into(), args: HashMap::new() };
-    stream.write_all(format!("{}\n", serde_json::to_string(&req)?).as_bytes())?;
-    let mut line = String::new();
-    let _ = BufReader::new(stream).read_line(&mut line);
+    let port = daemon.port;
+    let _ = daemon.request("shutdown", HashMap::new());
     for _ in 0..50 {
-        if TcpStream::connect_timeout(&([127, 0, 0, 1], info.port).into(), Duration::from_millis(200)).is_err() {
+        if TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(200)).is_err() {
             break;
         }
         std::thread::sleep(Duration::from_millis(100));

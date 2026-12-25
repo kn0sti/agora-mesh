@@ -4,14 +4,14 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail};
 use iroh::endpoint::{RecvStream, SendStream, presets};
 use iroh::{Endpoint, EndpointId, SecretKey};
-use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 
+use crate::control::{self, DaemonInfo, Request, Response};
 use crate::members;
 use crate::memory::{self, MemEntry};
 use crate::project;
@@ -24,6 +24,8 @@ const HEARTBEAT: Duration = Duration::from_secs(15);
 const DEAD_AFTER: Duration = Duration::from_secs(45);
 const REDIAL: Duration = Duration::from_secs(10);
 const MAX_ROOMS: usize = 2;
+/// Connections to the control port that have not proved yet that they belong to this user.
+const MAX_UNPROVEN: usize = 32;
 /// Events one peer can cause here within `EVENT_WINDOW`. All peers that ask to join count as one.
 const MAX_EVENTS: u32 = 30;
 const EVENT_WINDOW: Duration = Duration::from_secs(10 * 60);
@@ -31,34 +33,6 @@ const EVENT_WINDOW: Duration = Duration::from_secs(10 * 60);
 const MAX_INVITES: usize = 8;
 /// Participants an invitation can name.
 const MAX_PARTICIPANTS: usize = 64;
-
-/// What the `agora` command reads to find the running daemon.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct DaemonInfo {
-    pub port: u16,
-    pub token: String,
-    pub pid: u32,
-}
-
-impl DaemonInfo {
-    pub fn path() -> std::path::PathBuf {
-        home().join("daemon.json")
-    }
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct Request {
-    pub token: String,
-    pub cmd: String,
-    #[serde(default)]
-    pub args: HashMap<String, String>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct Response {
-    pub ok: bool,
-    pub text: String,
-}
 
 struct PendingJoin {
     id: String,
@@ -528,7 +502,7 @@ pub async fn run() -> Result<()> {
 
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let token = data_encoding::HEXLOWER.encode(&rand::random::<[u8; 16]>());
-    let info = DaemonInfo { port: listener.local_addr()?.port(), token: token.clone(), pid: std::process::id() };
+    let info = DaemonInfo { port: listener.local_addr()?.port(), token: token.clone(), pid: std::process::id(), proves: true };
     write_private(&DaemonInfo::path(), &serde_json::to_string(&info)?)?;
 
     let shared = Arc::new(Shared::new(endpoint.clone(), state, secret));
@@ -539,29 +513,58 @@ pub async fn run() -> Result<()> {
     tokio::spawn(obsidian_loop(shared.clone()));
     tokio::spawn(dial_loop(shared.clone()));
 
-    loop {
-        tokio::select! {
-            accepted = listener.accept() => {
-                let (stream, _) = accepted?;
-                let shared = shared.clone();
-                let token = token.clone();
+    tokio::spawn(control_loop(shared.clone(), listener, token));
+
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = told_to_end() => {}
+        // Let the answer to `agora stop` go out first.
+        _ = shared.shutdown.notified() => tokio::time::sleep(Duration::from_millis(150)).await,
+    }
+    // Unless another daemon has written its own meanwhile.
+    if DaemonInfo::read().is_some_and(|i| i.pid == std::process::id()) {
+        let _ = std::fs::remove_file(DaemonInfo::path());
+    }
+    endpoint.close().await;
+    Ok(())
+}
+
+/// Returns when the system asks the daemon to end: at a logout, or with `kill`.
+async fn told_to_end() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let (Ok(mut term), Ok(mut hangup)) = (signal(SignalKind::terminate()), signal(SignalKind::hangup())) {
+            tokio::select! {
+                _ = term.recv() => {}
+                _ = hangup.recv() => {}
+            }
+            return;
+        }
+    }
+    std::future::pending().await
+}
+
+/// Answers the `agora` command. The port can be reached by every user of this
+/// machine, so nothing that happens on it ends the daemon.
+async fn control_loop(shared: Arc<Shared>, listener: TcpListener, token: String) {
+    let slots = Arc::new(Semaphore::new(MAX_UNPROVEN));
+    while let Ok(slot) = slots.clone().acquire_owned().await {
+        match listener.accept().await {
+            Ok((stream, _)) => {
+                let (shared, token) = (shared.clone(), token.clone());
                 tokio::spawn(async move {
-                    if let Err(e) = serve_control(shared, stream, &token).await {
+                    if let Err(e) = serve_control(shared, stream, &token, slot).await {
                         eprintln!("control request failed: {e}");
                     }
                 });
             }
-            _ = tokio::signal::ctrl_c() => break,
-            _ = shared.shutdown.notified() => {
-                // Let the answer to `agora stop` go out first.
-                tokio::time::sleep(Duration::from_millis(150)).await;
-                break;
+            Err(e) => {
+                eprintln!("the control port takes no connection right now: {e}");
+                tokio::time::sleep(Duration::from_secs(1)).await;
             }
         }
     }
-    let _ = std::fs::remove_file(DaemonInfo::path());
-    endpoint.close().await;
-    Ok(())
 }
 
 // ---------------------------------------------------------------- peer links
@@ -1122,24 +1125,21 @@ fn broadcast_members(shared: &Shared, network: &str) {
 
 // ------------------------------------------------------------ local control
 
-async fn serve_control(shared: Arc<Shared>, stream: tokio::net::TcpStream, token: &str) -> Result<()> {
+async fn serve_control(shared: Arc<Shared>, stream: tokio::net::TcpStream, token: &str, slot: OwnedSemaphorePermit) -> Result<()> {
     let (read, mut write) = stream.into_split();
-    let mut line = String::new();
     // A request is one line; nothing legitimate is larger than a diff for review.
-    BufReader::new(read.take(4 << 20)).read_line(&mut line).await?;
-    let req: Request = serde_json::from_str(&line).context("malformed control request")?;
-    let resp = if req.token != token {
-        Response { ok: false, text: "wrong control token".into() }
-    } else if ["discuss", "wait", "say", "go", "cancel", "ask", "delegate"].contains(&req.cmd.as_str()) {
-        match waiting_command(&shared, &req).await {
-            Ok(text) => Response { ok: true, text },
-            Err(e) => Response { ok: false, text: e.to_string() },
+    let mut read = BufReader::new(read.take(4 << 20));
+    let answer = match control::receive(&mut read, &mut write, token).await {
+        Ok(req) => {
+            // A command can wait here for as long as a room runs.
+            drop(slot);
+            if ["discuss", "wait", "say", "go", "cancel", "ask", "delegate"].contains(&req.cmd.as_str()) { waiting_command(&shared, &req).await } else { command(&shared, &req) }
         }
-    } else {
-        match command(&shared, &req) {
-            Ok(text) => Response { ok: true, text },
-            Err(e) => Response { ok: false, text: e.to_string() },
-        }
+        Err(e) => Err(e),
+    };
+    let resp = match answer {
+        Ok(text) => Response { ok: true, text },
+        Err(e) => Response { ok: false, text: e.to_string() },
     };
     write.write_all(format!("{}\n", serde_json::to_string(&resp)?).as_bytes()).await?;
     Ok(())
