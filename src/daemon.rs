@@ -94,6 +94,29 @@ pub struct Shared {
 }
 
 impl Shared {
+    fn new(endpoint: Endpoint, state: State, secret: SecretKey) -> Shared {
+        Shared {
+            me: endpoint.id().to_string(),
+            endpoint,
+            blocklist: Mutex::new(state.blocklist.clone()),
+            state: Mutex::new(state),
+            conns: Mutex::new(HashMap::new()),
+            rooms: Mutex::new(HashMap::new()),
+            capacity: Mutex::new(HashMap::new()),
+            harnesses: Mutex::new(HashMap::new()),
+            waiting: Mutex::new(HashMap::new()),
+            activity: Mutex::new(HashMap::new()),
+            secret,
+            links: Mutex::new(HashMap::new()),
+            notices: Mutex::new(Vec::new()),
+            invites: Mutex::new(HashMap::new()),
+            pending: Mutex::new(HashMap::new()),
+            dialing: Mutex::new(HashSet::new()),
+            redial: Notify::new(),
+            shutdown: Notify::new(),
+        }
+    }
+
     /// Records this machine's capacity and tells every connected peer.
     pub fn report_capacity(&self, capacity: Capacity) {
         let changed = self.capacity.lock().unwrap().insert(self.me.clone(), capacity) != Some(capacity);
@@ -422,27 +445,7 @@ pub async fn run() -> Result<()> {
     let info = DaemonInfo { port: listener.local_addr()?.port(), token: token.clone(), pid: std::process::id() };
     write_private(&DaemonInfo::path(), &serde_json::to_string(&info)?)?;
 
-    let blocklist = state.blocklist.clone();
-    let shared = Arc::new(Shared {
-        me: endpoint.id().to_string(),
-        endpoint: endpoint.clone(),
-        state: Mutex::new(state),
-        conns: Mutex::new(HashMap::new()),
-        rooms: Mutex::new(HashMap::new()),
-        capacity: Mutex::new(HashMap::new()),
-        harnesses: Mutex::new(HashMap::new()),
-        waiting: Mutex::new(HashMap::new()),
-        blocklist: Mutex::new(blocklist),
-        activity: Mutex::new(HashMap::new()),
-        secret,
-        links: Mutex::new(HashMap::new()),
-        notices: Mutex::new(Vec::new()),
-        invites: Mutex::new(HashMap::new()),
-        pending: Mutex::new(HashMap::new()),
-        dialing: Mutex::new(HashSet::new()),
-        redial: Notify::new(),
-        shutdown: Notify::new(),
-    });
+    let shared = Arc::new(Shared::new(endpoint.clone(), state, secret));
     eprintln!("agora daemon running, peer id {}", shared.me);
     prune_rooms();
 
@@ -1735,6 +1738,24 @@ fn status(shared: &Shared) -> String {
         out.push_str(&r);
     }
     out
+}
+
+#[cfg(test)]
+impl Shared {
+    /// A daemon for a test: nothing listens and nothing is dialled. Its messages
+    /// to a peer are read from what `link` returns.
+    pub async fn for_test(name: &str, secret: [u8; 32], networks: Vec<Network>) -> Arc<Shared> {
+        let secret = SecretKey::from_bytes(&secret);
+        let endpoint = Endpoint::builder(presets::Minimal).secret_key(secret.clone()).bind().await.unwrap();
+        let state = State { name: name.into(), secret_key: String::new(), networks, projects: vec![], blocklist: vec![], obsidian: None, notify: None };
+        Arc::new(Shared::new(endpoint, state, secret))
+    }
+
+    pub fn link(&self, peer: &str) -> (mpsc::UnboundedSender<Msg>, mpsc::UnboundedReceiver<Msg>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.conns.lock().unwrap().insert(peer.to_string(), tx.clone());
+        (tx, rx)
+    }
 }
 
 #[cfg(test)]

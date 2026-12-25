@@ -52,6 +52,10 @@ pub struct State {
 
 /// Data directory. `AGORA_HOME` overrides it, which lets two daemons run on one machine.
 pub fn home() -> PathBuf {
+    #[cfg(test)]
+    if let Some(dir) = crate::testing::home() {
+        return dir;
+    }
     match std::env::var_os("AGORA_HOME") {
         Some(p) => PathBuf::from(p),
         None => dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(".agora"),

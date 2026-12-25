@@ -12,7 +12,7 @@ use anyhow::{Result, anyhow, bail};
 use tokio::sync::{mpsc, watch};
 
 use crate::daemon::Shared;
-use crate::project;
+use crate::project::{self, Branch};
 use crate::proto::{self, KINDS, Member, Msg, Participant};
 use crate::session::{Session, is_limit};
 use crate::state::home;
@@ -198,7 +198,7 @@ fn is_critic(entries: &[Entry], me: &str) -> bool {
 
 /// What a taker is told: what its own machine fetched from origin, and what
 /// the first owner's machine reported, if it still could.
-fn taker_note(fetch: bool, dir: &Path, branch: &str, reported: Option<&str>) -> Option<String> {
+fn taker_note(fetch: bool, dir: &Path, branch: &Branch, reported: Option<&str>) -> Option<String> {
     let fetched = fetch.then(|| project::origin_note(dir, branch));
     match (fetched, reported) {
         (Some(f), Some(r)) => Some(format!("{r} {f}")),
@@ -224,7 +224,7 @@ fn no_report(reply: &str) -> (String, String) {
     ("BLOCKED".to_string(), format!("The session did not report on the package. Its last reply:\n{shown}"))
 }
 
-fn work_prompt(package: u32, title: &str, branch: &str, taken_from: Option<&str>, note: Option<&str>, has_repo: bool) -> String {
+fn work_prompt(package: u32, title: &str, branch: &Branch, taken_from: Option<&str>, note: Option<&str>, has_repo: bool) -> String {
     let takeover = match taken_from {
         Some(from) => {
             let state = note.map(|n| format!(" What is known about its state: {n}")).unwrap_or_default();
@@ -344,7 +344,7 @@ struct Pkg {
     id: u32,
     owner: String,
     title: String,
-    branch: String,
+    branch: Branch,
     state: PkgState,
     /// Name of the peer that started the package, after a handover.
     taken_from: Option<String>,
@@ -713,7 +713,7 @@ A line that starts with \"Checked on\" was added by that machine's daemon from g
             .into_iter()
             .enumerate()
             .map(|(i, (owner, title))| {
-                let branch = format!("agora/{}/{}", self.room_id, self.participant(&owner).name.to_lowercase());
+                let branch = Branch::of(&self.room_id, &self.participant(&owner).name);
                 Pkg { id: i as u32 + 1, owner, title, branch, state: PkgState::Open, taken_from: None, note: None }
             })
             .collect();
@@ -761,7 +761,7 @@ A line that starts with \"Checked on\" was added by that machine's daemon from g
                         room_id: self.room_id.clone(),
                         package: p.id,
                         title: p.title.clone(),
-                        branch: p.branch.clone(),
+                        branch: p.branch.to_string(),
                         taken_from: p.taken_from.clone(),
                         minutes: self.work.minutes,
                         note: p.note.clone(),
@@ -1005,7 +1005,7 @@ A line that starts with \"Checked on\" was added by that machine's daemon from g
             .enumerate()
             .map(|(i, (owner, title))| {
                 let name = self.participant(owner).name;
-                format!("#{} {}: {} (branch agora/{}/{})", i + 1, name, title, self.room_id, name.to_lowercase())
+                format!("#{} {}: {} (branch {})", i + 1, name, title, Branch::of(&self.room_id, &name))
             })
             .collect::<Vec<_>>()
             .join("\n")
@@ -1409,9 +1409,8 @@ pub async fn run_joiner(shared: Arc<Shared>, invite: Invite, mut rx: mpsc::Recei
             session.timeout = WORK_TIMEOUT;
             let how = if has_clone {
                 format!(
-                    " Work on the branch `agora/{}/{}`: create it from the current HEAD, commit on it, and push it to origin if you are allowed to.",
-                    invite.room_id,
-                    my_name.to_lowercase()
+                    " Work on the branch `{}`: create it from the current HEAD, commit on it, and push it to origin if you are allowed to.",
+                    Branch::of(&invite.room_id, &my_name)
                 )
             } else {
                 String::new()
@@ -1551,6 +1550,15 @@ This answer needs no kind on the first line.{project_note}\n\nQuestion: {}",
                     shared.send_to(&invite.from, m.clone());
                     continue;
                 }
+                // The daemon runs git with the branch, so it has to be one of this room.
+                let Some(branch) = Branch::parse(&invite.room_id, &branch) else {
+                    let text = "the package names a branch that is not one of this room, so it was not started".to_string();
+                    let m = say(&mut said, "BLOCKED".to_string(), text, used(&session, &work_session), 0, Some(package));
+                    reports.insert(package, m.clone());
+                    pending = Some(m.clone());
+                    shared.send_to(&invite.from, m);
+                    continue;
+                };
                 // The human of this machine wants to see a package before it is built here.
                 if !approved.contains(&package) && shared.asks_before_work(&invite.from) {
                     let note_of_owner = note;
@@ -1560,7 +1568,10 @@ This answer needs no kind on the first line.{project_note}\n\nQuestion: {}",
                     append(&dir, "log.md", &format!("Waiting for a human on this machine: {note}\n"));
                     let m = say(&mut said, "HOLD".to_string(), format!("{note} waits for a human on {my_name}"), used(&session, &work_session), 0, None);
                     shared.send_to(&invite.from, m);
-                    held = Some((package, RoomEvent::Remote(p, Msg::Work { room_id: invite.room_id.clone(), package, title, branch, taken_from, minutes, note: note_of_owner })));
+                    held = Some((
+                        package,
+                        RoomEvent::Remote(p, Msg::Work { room_id: invite.room_id.clone(), package, title, branch: branch.to_string(), taken_from, minutes, note: note_of_owner }),
+                    ));
                     continue;
                 }
                 let note = taker_note(taken_from.is_some() && has_clone, &work_dir, &branch, note.as_deref());
@@ -1657,6 +1668,88 @@ This answer needs no kind on the first line.{project_note}\n\nQuestion: {}",
     let messages = std::fs::read_to_string(dir.join("log.md")).map(|l| l.lines().filter(|x| x.starts_with("[#")).count()).unwrap_or(0);
     write_stats(&dir, &invite.room_id, &invite.topic, "joined", &reason, messages, &session, None, started.elapsed());
     outcome.map(|_| ())
+}
+
+#[cfg(all(test, unix))]
+mod joiner_tests {
+    use super::*;
+    use crate::testing::{Home, id, key, member, network};
+
+    const ROOM: &str = "0a1b2c3d";
+
+    /// A room this machine (peer 1) joined, opened by peer 2, whose messages are played by the test.
+    struct Joined {
+        shared: Arc<Shared>,
+        events: mpsc::Sender<RoomEvent>,
+        sent: mpsc::UnboundedReceiver<Msg>,
+        _cancel: watch::Sender<bool>,
+    }
+
+    impl Joined {
+        async fn new(rights: &str, change: impl FnOnce(&mut Invite, &mut Member)) -> Joined {
+            let mut opener = member(2, "Mac", rights);
+            let participants = vec![Participant { id: id(2), name: "Mac".into() }, Participant { id: id(1), name: "Heimserver".into() }];
+            let mut invite = Invite {
+                room_id: ROOM.into(),
+                topic: "Build it".into(),
+                from: id(2),
+                turn_budget: 3,
+                participants,
+                rights: rights.into(),
+                project: None,
+                mode: String::new(),
+                catch_up: None,
+                seq: 0,
+                lean: false,
+                model: None,
+            };
+            change(&mut invite, &mut opener);
+            let shared = Shared::for_test("Heimserver", key(1), vec![network(vec![opener])]).await;
+            let (_, sent) = shared.link(&id(2));
+            let (events, rx) = mpsc::channel(64);
+            let (cancel, cancelled) = watch::channel(false);
+            tokio::spawn(run_joiner(shared.clone(), invite, rx, cancelled));
+            Joined { shared, events, sent, _cancel: cancel }
+        }
+
+        async fn opener_says(&self, msg: Msg) {
+            self.events.send(RoomEvent::Remote(id(2), msg)).await.unwrap();
+        }
+
+        async fn work(&self, package: u32, title: &str, branch: &str) {
+            let msg = Msg::Work { room_id: ROOM.into(), package, title: title.into(), branch: branch.into(), taken_from: None, minutes: 1, note: None };
+            self.opener_says(msg).await;
+        }
+
+        /// What this machine sends next: the kind and the text of a contribution, or the name of another message.
+        async fn next(&mut self) -> (String, String) {
+            loop {
+                match tokio::time::timeout(Duration::from_secs(20), self.sent.recv()).await.expect("the machine sends something").unwrap() {
+                    Msg::Say { kind, text, .. } => return (kind, text),
+                    Msg::RoomJoin { .. } => return ("JOINED".into(), String::new()),
+                    Msg::RoomDecline { reason, .. } => return ("DECLINED".into(), reason),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_package_on_a_branch_of_another_name_is_not_started() {
+        let home = Home::new().with_fake_sessions();
+        let mut room = Joined::new("full", |_, _| {}).await;
+        assert_eq!(room.next().await.0, "JOINED");
+        for (n, branch) in ["main", "--quiet", "agora/ffff/heimserver", "agora/0a1b2c3d/heimserver:refs/heads/main"].into_iter().enumerate() {
+            room.work(n as u32 + 1, "backend", branch).await;
+            let (kind, text) = room.next().await;
+            assert_eq!(kind, "BLOCKED", "{branch}: {text}");
+            assert!(text.contains("not one of this room"), "{branch}: {text}");
+        }
+        room.work(9, "backend", "agora/0a1b2c3d/heimserver").await;
+        assert_eq!(room.next().await.0, "DONE");
+        assert!(home.read("fake-args.log").lines().count() == 1);
+        drop(room.shared);
+    }
 }
 
 #[cfg(test)]

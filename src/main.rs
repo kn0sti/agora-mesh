@@ -9,6 +9,8 @@ mod proto;
 mod room;
 mod session;
 mod state;
+#[cfg(test)]
+mod testing;
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
