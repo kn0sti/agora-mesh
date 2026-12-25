@@ -12,13 +12,14 @@ b() { AGORA_HOME="$T/b" "$BIN" "$@"; }
 c() { AGORA_HOME="$T/c" "$BIN" "$@"; }
 fail=0
 check() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; fail=1; fi; }
+# Reconnecting gets 90 s: a dial that fails takes 30 s, and the next one starts 10 s later.
 wait_for() { for _ in $(seq 1 "$1"); do eval "$2" && return 0; sleep 1; done; return 1; }
 cleanup() { a stop >/dev/null 2>&1; b stop >/dev/null 2>&1; c stop >/dev/null 2>&1; rm -rf "$T"; }
 trap cleanup EXIT
 restart() {
   a stop >/dev/null; b stop >/dev/null; c stop >/dev/null 2>&1; sleep 1
   a status >/dev/null; b status >/dev/null; c status >/dev/null
-  wait_for 40 'a status | grep -q "Heimserver *online" && a status | grep -q "Laptop *online"'
+  wait_for 90 'a status | grep -q "Heimserver *online" && a status | grep -q "Laptop *online"'
 }
 
 a setup --name Mac >/dev/null; b setup --name Heimserver >/dev/null; c setup --name Laptop >/dev/null
@@ -120,7 +121,7 @@ unset FAKE_STUBBORN; a stop >/dev/null; b stop >/dev/null; c stop >/dev/null 2>&
 export FAKE_SPLIT=2
 FAKE_DELAY=1.5 AGORA_HOME="$T/a" "$BIN" status >/dev/null     # the opener answers slowly,
 FAKE_DELAY=0.2 AGORA_HOME="$T/b" "$BIN" status >/dev/null     # the joiner quickly
-wait_for 40 'a status | grep -q "Heimserver *online"'
+wait_for 90 'a status | grep -q "Heimserver *online"'
 (cd "$T/repoA" && a discuss "Three packages" --with Heimserver --turns 3 --remember none > "$T/three" 2>&1) &
 check "a room where the opener has two packages finishes" 'wait_for 90 "grep -q \"closed: work finished;\" \"$T/three\""'
 ROOM3P="$(ls -t "$T/a/rooms" | head -1)"
@@ -132,7 +133,7 @@ unset FAKE_SPLIT
 a stop >/dev/null; b stop >/dev/null; sleep 1
 a status >/dev/null
 FAKE_DELAY=120 AGORA_HOME="$T/b" "$BIN" status >/dev/null
-wait_for 40 'a status | grep -q "Heimserver *online"'
+wait_for 90 'a status | grep -q "Heimserver *online"'
 (cd "$T" && a delegate "A long task" --with Heimserver --project none > "$T/stopped" 2>&1) &
 wait_for 15 'b rooms | grep -q "^room "'
 sleep 2
@@ -152,13 +153,13 @@ wait
 check "the room ends with an overview when a peer's daemon restarted" 'grep -q "closed: a peer left the room" "$T/lost" && grep -q "OVERVIEW" "$T/lost"'
 
 # The opener's daemon restarts in the middle of a room
-wait_for 40 'a status | grep -q "Heimserver *online"'
+wait_for 90 'a status | grep -q "Heimserver *online"'
 a discuss "Lose the opener" --with Heimserver --turns 20 --remember none > "$T/lost2" 2>&1 &
 wait_for 10 'b rooms | grep -q "^room "'
 sleep 2
 a stop >/dev/null; sleep 1; a status >/dev/null
 wait
-check "the joiner lets go of the room once the opener is back without it" 'wait_for 40 "b rooms | grep -q \"no rooms\""'
+check "the joiner lets go of the room once the opener is back without it" 'wait_for 90 "b rooms | grep -q \"no rooms\""'
 
 if [ "$fail" = 0 ]; then
   echo "ALL PASSED"

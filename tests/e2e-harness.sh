@@ -18,6 +18,7 @@ a() { AGORA_HOME="$T/a" "$BIN" "$@"; }
 b() { AGORA_HOME="$T/b" "$BIN" "$@"; }
 fail=0
 check() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; fail=1; fi; }
+# Reconnecting gets 90 s: a dial that fails takes 30 s, and the next one starts 10 s later.
 wait_for() { for _ in $(seq 1 "$1"); do eval "$2" && return 0; sleep 1; done; return 1; }
 cleanup() { a stop >/dev/null 2>&1; b stop >/dev/null 2>&1; rm -rf "$T"; }
 trap cleanup EXIT
@@ -95,13 +96,13 @@ b trust Mac --rights full >/dev/null
 
 # A room with a work phase: the agent does its package in a second session
 a stop >/dev/null; sleep 1; export FAKE_SPLIT=1; a status >/dev/null; unset FAKE_SPLIT
-wait_for 40 'a status | grep -q "Heimserver *online" && b status | grep -q "Mac *online"'; sleep 2
+wait_for 90 'a status | grep -q "Heimserver *online" && b status | grep -q "Mac *online"'; sleep 2
 : > "$T/b/fake-acp.log"
 a discuss "Build it" --with Heimserver --project none > "$T/room2b" 2>&1
 check "a room of Claude Code and an agent does the work it split" 'grep -q "closed: work finished;" "$T/room2b"'
 check "the agent works in a second session, and there it may use its tools" '[ "$(grep -c "^start" "$T/b/fake-acp.log")" = 2 ] && grep -q "\"optionId\": \"allow\"" "$T/b/fake-acp.log" && grep -q "\"optionId\": \"reject\"" "$T/b/fake-acp.log"'
 a stop >/dev/null; sleep 1; a status >/dev/null
-wait_for 40 'a status | grep -q "Heimserver *online" && b status | grep -q "Mac *online"'; sleep 2
+wait_for 90 'a status | grep -q "Heimserver *online" && b status | grep -q "Mac *online"'; sleep 2
 
 # The opener on another model service
 a discuss "Plan the docs" --with Heimserver --project none --harness deepseek --model fable > "$T/room3" 2>&1

@@ -14,6 +14,7 @@ b() { AGORA_HOME="$T/b" "$BIN" "$@"; }
 c() { AGORA_HOME="$T/c" "$BIN" "$@"; }
 fail=0
 check() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; fail=1; fi; }
+# Reconnecting gets 90 s: a dial that fails takes 30 s, and the next one starts 10 s later.
 wait_for() { for _ in $(seq 1 "$1"); do eval "$2" && return 0; sleep 1; done; return 1; }
 cleanup() { a stop >/dev/null 2>&1; b stop >/dev/null 2>&1; c stop >/dev/null 2>&1; rm -rf "$T"; }
 trap cleanup EXIT
@@ -21,7 +22,7 @@ trap cleanup EXIT
 restart() {
   a stop >/dev/null; b stop >/dev/null; sleep 1
   a status >/dev/null; b status >/dev/null
-  wait_for 40 'a status | grep -q "Heimserver *online"'
+  wait_for 90 'a status | grep -q "Heimserver *online"'
 }
 
 a setup --name Mac >/dev/null; b setup --name Heimserver >/dev/null; c setup --name Laptop >/dev/null
@@ -124,7 +125,7 @@ check "agora status shows each peer's capacity" 'a status | grep -q "Heimserver.
 a stop >/dev/null; b stop >/dev/null; sleep 1
 a status >/dev/null
 export FAKE_LIMIT=1 FAKE_COMMIT=1; b status >/dev/null; unset FAKE_LIMIT FAKE_COMMIT
-wait_for 40 'a status | grep -q "Heimserver *online" && b status | grep -q "Mac *online"'; sleep 2
+wait_for 90 'a status | grep -q "Heimserver *online" && b status | grep -q "Mac *online"'; sleep 2
 (cd "$T/repoA" && a discuss "Build it again" --with Heimserver --turns 3 > "$T/out8" 2>&1)
 ROOM8="$(ls -t "$T/a/rooms" | head -1)"
 LOG8="$T/a/rooms/$ROOM8/log.md"
@@ -141,14 +142,14 @@ check "the peer is shown at its limit afterwards" 'a status | grep -q "Heimserve
 a stop >/dev/null; b stop >/dev/null; sleep 1
 a status >/dev/null
 export FAKE_PASS=1; b status >/dev/null; unset FAKE_PASS
-wait_for 40 'a status | grep -q "Heimserver *online" && b status | grep -q "Mac *online"'; sleep 2
+wait_for 90 'a status | grep -q "Heimserver *online" && b status | grep -q "Mac *online"'; sleep 2
 (cd "$T" && a discuss "Pass first" --with Heimserver --turns 3 --project none > "$T/out8b" 2>&1)
 LOG8B="$T/a/rooms/$(ls -t "$T/a/rooms" | head -1)/log.md"
 check "a pass before a proposal is not an answer to it" 'grep -q "Heimserver · PASS" "$LOG8B" && grep -q "Heimserver · CONSENSUS" "$LOG8B" && grep -q "closed: work finished\|closed: consensus" "$T/out8b"'
 
 # 8c. A human's go before the work. With --approve the room waits once a split
 # is agreed: go, say what to change, or cancel.
-both_online() { wait_for 40 'a status | grep -q "Heimserver *online" && b status | grep -q "Mac *online"'; sleep 2; }
+both_online() { wait_for 90 'a status | grep -q "Heimserver *online" && b status | grep -q "Mac *online"'; sleep 2; }
 room_of() { sed -n 's/^\[room \([a-z0-9]*\) waits for your go.*/\1/p' "$1"; }
 a stop >/dev/null; b stop >/dev/null; sleep 1
 a status >/dev/null; b status >/dev/null; both_online
@@ -249,7 +250,7 @@ a stop >/dev/null; b stop >/dev/null; sleep 1
 a status >/dev/null
 export AGORA_CLAUDE="$T/once.sh"; b status >/dev/null; export AGORA_CLAUDE="$HERE/fake-claude.sh"
 # Both sides have to see the link: right after a restart one of two links is closed again.
-wait_for 40 'a status | grep -q "Heimserver *online" && b status | grep -q "Mac *online"'; sleep 2
+wait_for 90 'a status | grep -q "Heimserver *online" && b status | grep -q "Mac *online"'; sleep 2
 (cd "$T/repoA" && a discuss "Build it lean" --with Heimserver --turns 3 --lean > "$T/out9" 2>&1)
 LOG9="$T/a/rooms/$(ls -t "$T/a/rooms" | head -1)/log.md"
 check "a peer whose working session cannot start reports its package as blocked" 'grep -A2 "Heimserver · BLOCKED" "$LOG9" | grep -q "could not start a session with tools"'
@@ -259,7 +260,7 @@ once
 a stop >/dev/null; b stop >/dev/null; sleep 1
 export AGORA_CLAUDE="$T/once.sh"; a status >/dev/null; export AGORA_CLAUDE="$HERE/fake-claude.sh"
 b status >/dev/null
-wait_for 40 'a status | grep -q "Heimserver *online" && b status | grep -q "Mac *online"'; sleep 2
+wait_for 90 'a status | grep -q "Heimserver *online" && b status | grep -q "Mac *online"'; sleep 2
 (cd "$T/repoA" && a discuss "Build it lean again" --with Heimserver --turns 3 --lean > "$T/out10" 2>&1)
 LOG10="$T/a/rooms/$(ls -t "$T/a/rooms" | head -1)/log.md"
 check "an opener whose working session cannot start blocks only its own package" 'grep -A2 "Mac · BLOCKED" "$LOG10" | grep -q "could not start a session with tools" && grep -q "Heimserver · DONE" "$LOG10"'

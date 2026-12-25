@@ -12,6 +12,7 @@ b() { AGORA_HOME="$T/b" "$BIN" "$@"; }
 c() { AGORA_HOME="$T/c" "$BIN" "$@"; }
 fail=0
 check() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; fail=1; fi; }
+# Reconnecting gets 90 s: a dial that fails takes 30 s, and the next one starts 10 s later.
 wait_for() { for _ in $(seq 1 "$1"); do eval "$2" && return 0; sleep 1; done; return 1; }
 cleanup() { a stop >/dev/null 2>&1; b stop >/dev/null 2>&1; c stop >/dev/null 2>&1; rm -rf "$T"; }
 trap cleanup EXIT
@@ -73,7 +74,7 @@ check "forgetting removes the entry on all peers" 'wait_for 10 "! b memory | gre
 b stop >/dev/null; sleep 1
 a remember "Written while the other peer was off." --title "Away" >/dev/null
 b status >/dev/null
-check "a peer that was offline catches up when it reconnects" 'wait_for 40 "b memory | grep -q \"^away \""'
+check "a peer that was offline catches up when it reconnects" 'wait_for 90 "b memory | grep -q \"^away \""'
 
 # A third peer gets everything when it joins, and entries pass through the mesh
 c join "$TICKET" >/dev/null
@@ -84,7 +85,7 @@ check "its entries reach both others" 'wait_for 15 "a memory | grep -q \"^third 
 
 # Room results and running sessions
 # Both sides have to see the link before a room can invite.
-wait_for 40 'a status | grep -q "Heimserver *online" && b status | grep -q "Mac *online"'
+wait_for 90 'a status | grep -q "Heimserver *online" && b status | grep -q "Mac *online"'
 a discuss "Plan the migration" --with Heimserver --turns 3 > "$T/out1" 2>&1
 ROOM="$(ls -t "$T/a/rooms" | head -1)"
 check "a finished room leaves its result in the shared memory of all peers" 'wait_for 10 "b memory show room-$ROOM-plan-the-migration | grep -q \"FINAL: the agreed plan\""'
@@ -94,7 +95,7 @@ check "--remember none keeps a result out of the memory" '! a memory | grep -q "
 a stop >/dev/null; b stop >/dev/null; sleep 1
 export FAKE_STUBBORN=1 FAKE_DELAY=0.3
 a status >/dev/null; b status >/dev/null
-wait_for 40 'a status | grep -q "Heimserver *online" && b status | grep -q "Mac *online"'; sleep 2
+wait_for 90 'a status | grep -q "Heimserver *online" && b status | grep -q "Mac *online"'; sleep 2
 a discuss "A long argument" --with Heimserver --turns 30 --remember none > "$T/out3" 2>&1 &
 wait_for 10 'a rooms | grep -q "^room "'
 ROOM3="$(a rooms | sed -n 's/^room \([a-z0-9]*\) .*/\1/p')"

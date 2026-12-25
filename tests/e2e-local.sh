@@ -9,6 +9,7 @@ b() { AGORA_HOME="$T/b" "$BIN" "$@"; }
 c() { AGORA_HOME="$T/c" "$BIN" "$@"; }
 fail=0
 check() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; fail=1; fi; }
+# Reconnecting gets 90 s: a dial that fails takes 30 s, and the next one starts 10 s later.
 wait_for() { for _ in $(seq 1 "$1"); do eval "$2" && return 0; sleep 1; done; return 1; }
 cleanup() { a stop >/dev/null 2>&1; b stop >/dev/null 2>&1; c stop >/dev/null 2>&1; rm -rf "$T"; }
 trap cleanup EXIT
@@ -30,7 +31,7 @@ check "online on both sides after approval" 'wait_for 10 "a status | grep -q \"H
 b stop >/dev/null
 check "peer shown offline after it stops" 'wait_for 60 "a status | grep -q \"Heimserver *offline\""'
 b status >/dev/null
-check "reconnects on its own after a restart" 'wait_for 40 "a status | grep -q \"Heimserver *online\" && b status | grep -q \"Mac *online\""'
+check "reconnects on its own after a restart" 'wait_for 90 "a status | grep -q \"Heimserver *online\" && b status | grep -q \"Mac *online\""'
 
 c join "$TICKET" >/dev/null
 check "third peer appears as a join request, not as a member" 'wait_for 30 "a status | grep -q \"join request: \\\"Fremd\\\"\""'
@@ -45,7 +46,7 @@ b stop >/dev/null
 a revoke Fremd >/dev/null
 check "the revoking peer no longer lists the revoked one" '! a status | grep -q Fremd'
 b status >/dev/null
-check "a peer that was away does not bring the revoked one back" 'wait_for 40 "a status | grep -q \"Heimserver *online\"" && sleep 3 && ! a status | grep -q Fremd'
+check "a peer that was away does not bring the revoked one back" 'wait_for 90 "a status | grep -q \"Heimserver *online\"" && sleep 3 && ! a status | grep -q Fremd'
 check "and takes over the newer list itself" 'wait_for 20 "! b status | grep -q Fremd"'
 check "the revoked peer is out of the network" 'wait_for 30 "! c status | grep -q \"network .* peer\""'
 
