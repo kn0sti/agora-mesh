@@ -733,10 +733,10 @@ fn apply(shared: &Arc<Shared>, peer: &str, network: &str, tx: &mpsc::UnboundedSe
             Ok(false)
         }
         Msg::MemPut { entry } => {
-            if is_live_member(shared, peer, tx) {
-                if let Err(e) = receive_entry(shared, peer, &entry) {
-                    eprintln!("memory entry from {} ignored: {e}", short(peer));
-                }
+            if is_live_member(shared, peer, tx)
+                && let Err(e) = receive_entry(shared, peer, &entry)
+            {
+                eprintln!("memory entry from {} ignored: {e}", short(peer));
             }
             Ok(true)
         }

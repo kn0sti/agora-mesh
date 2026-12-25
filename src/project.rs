@@ -34,18 +34,17 @@ pub fn normalize(url: &str) -> String {
         }
     }
     // Drop `user@` in front of the host.
-    if let Some(at) = s.find('@') {
-        if !s[..at].contains('/') {
-            s = s[at + 1..].to_string();
-        }
+    if let Some(at) = s.find('@')
+        && !s[..at].contains('/')
+    {
+        s = s[at + 1..].to_string();
     }
     // scp-like `host:owner/repo`
-    if !had_scheme {
-        if let Some(colon) = s.find(':') {
-            if !s[..colon].contains('/') {
-                s.replace_range(colon..colon + 1, "/");
-            }
-        }
+    if !had_scheme
+        && let Some(colon) = s.find(':')
+        && !s[..colon].contains('/')
+    {
+        s.replace_range(colon..colon + 1, "/");
     }
     let s = s.trim_end_matches('/');
     s.strip_suffix(".git").unwrap_or(s).to_string()

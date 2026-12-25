@@ -249,6 +249,7 @@ Reply with the first line DONE or BLOCKED, then at most six lines: what you did,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_stats(
     dir: &Path,
     room_id: &str,
@@ -352,6 +353,7 @@ struct Pkg {
 }
 
 /// Runs a room from invitation to result. Returns the text for the human who asked.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_opener(
     shared: Arc<Shared>,
     room_id: String,
@@ -630,10 +632,10 @@ and where relevant information can be found. This one message needs no kind on t
 
         // If the peers agreed on a split, they now do the work.
         let mut reason = reason.to_string();
-        if reason == "consensus" {
-            if let Some(split) = self.split.clone() {
-                reason = self.work_phase(split).await?;
-            }
+        if reason == "consensus"
+            && let Some(split) = self.split.clone()
+        {
+            reason = self.work_phase(split).await?;
         }
         // Stopped before the work: what the peers agreed on is still the result.
         let held = reason.starts_with("a human stopped") || reason.starts_with("nobody gave the go");
@@ -1172,18 +1174,18 @@ A line that starts with \"Checked on\" was added by that machine's daemon from g
             }
             // A package waits for a human on the machine it was sent to.
             RoomEvent::Remote(p, Msg::Say { kind, text, n, .. }) if kind == "HOLD" => {
-                if let Some(j) = self.joiners.iter().find(|j| j.id == p).cloned() {
-                    if self.fresh(&p, n) {
-                        self.publish(&j, "HOLD", &text, None);
-                    }
+                if let Some(j) = self.joiners.iter().find(|j| j.id == p).cloned()
+                    && self.fresh(&p, n)
+                {
+                    self.publish(&j, "HOLD", &text, None);
                 }
             }
             RoomEvent::Remote(p, Msg::Say { kind, text, extra_turns, n, .. }) if kind == "HUMAN" => {
-                if let Some(j) = self.joiners.iter().find(|j| j.id == p).cloned() {
-                    if self.fresh(&p, n) {
-                        self.grant(extra_turns);
-                        self.publish_human(&j, &text);
-                    }
+                if let Some(j) = self.joiners.iter().find(|j| j.id == p).cloned()
+                    && self.fresh(&p, n)
+                {
+                    self.grant(extra_turns);
+                    self.publish_human(&j, &text);
                 }
             }
             // A joiner that leaves, or whose daemon lost the room, drops out; the others go on.
@@ -1284,6 +1286,7 @@ A line that starts with \"Checked on\" was added by that machine's daemon from g
 
 /// Asks one peer one question. No session runs on the asking machine, so the
 /// question costs tokens only where it is answered.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_ask(
     shared: Arc<Shared>,
     room_id: String,

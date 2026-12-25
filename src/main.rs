@@ -584,10 +584,10 @@ fn stats() -> Result<()> {
     let mut rows: Vec<serde_json::Value> = Vec::new();
     if let Ok(dirs) = std::fs::read_dir(state::home().join("rooms")) {
         for d in dirs.flatten() {
-            if let Ok(text) = std::fs::read_to_string(d.path().join("stats.json")) {
-                if let Ok(v) = serde_json::from_str(&text) {
-                    rows.push(v);
-                }
+            if let Ok(text) = std::fs::read_to_string(d.path().join("stats.json"))
+                && let Ok(v) = serde_json::from_str(&text)
+            {
+                rows.push(v);
             }
         }
     }

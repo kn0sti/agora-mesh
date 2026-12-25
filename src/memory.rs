@@ -281,19 +281,19 @@ pub fn parse_note(text: &str, file_stem: &str) -> Note {
     let mut title = file_stem.trim().to_string();
     let mut importance = "normal".to_string();
     let mut body = text;
-    if let Some(rest) = text.strip_prefix("---\n") {
-        if let Some(end) = rest.find("\n---") {
-            for line in rest[..end].lines() {
-                let Some((key, value)) = line.split_once(':') else { continue };
-                let value = value.trim();
-                match key.trim() {
-                    "title" if !value.is_empty() => title = value.to_string(),
-                    "importance" if IMPORTANCE.contains(&value) => importance = value.to_string(),
-                    _ => {}
-                }
+    if let Some(rest) = text.strip_prefix("---\n")
+        && let Some(end) = rest.find("\n---")
+    {
+        for line in rest[..end].lines() {
+            let Some((key, value)) = line.split_once(':') else { continue };
+            let value = value.trim();
+            match key.trim() {
+                "title" if !value.is_empty() => title = value.to_string(),
+                "importance" if IMPORTANCE.contains(&value) => importance = value.to_string(),
+                _ => {}
             }
-            body = &rest[end + 4..];
         }
+        body = &rest[end + 4..];
     }
     Note { title, importance, body: body.trim().to_string() }
 }
