@@ -428,9 +428,10 @@ pub async fn run_opener(
     let work_dir = project.as_ref().map(|(_, d)| d.clone()).unwrap_or_else(|| dir.clone());
     // A lean room discusses without tools. A harness that nothing checks
     // discusses with reading rights only, so that it cannot start the work
-    // before the room agreed. In both cases `work_turn` starts a second
-    // session with tools for the work phase.
-    let split = lean || crate::harness::reads_while_discussing(harness.as_deref());
+    // before the room agreed, and so does a session whose human wants to give
+    // a go first. In each case `work_turn` starts a second session with tools
+    // for the work phase.
+    let split = lean || work.approve || crate::harness::reads_while_discussing(harness.as_deref());
     let discuss_rights = if lean {
         "lean"
     } else if split {
@@ -1776,17 +1777,27 @@ mod opener_tests {
     use super::*;
     use crate::testing::{Home, id, key, member, network};
 
-    /// A room this machine (peer 1) opened with peer 2, whose messages are played by the test.
+    // Rooms this machine (peer 1) opened with peer 2, whose messages are played by the test.
+
     #[tokio::test]
     async fn a_contribution_says_only_what_its_author_may_say() {
-        let home = Home::new().with_fake_sessions();
+        // With a go before the work this machine's session only reads until then.
+        for approve in [false, true] {
+            let home = Home::new().with_fake_sessions();
+            a_room_with_an_odd_contribution(&home, approve).await;
+            let args = home.read("fake-args.log");
+            assert_eq!((args.contains("--permission-mode auto"), args.contains("--tools Read,Grep,Glob")), (!approve, approve), "{args}");
+        }
+    }
+
+    async fn a_room_with_an_odd_contribution(home: &Home, approve: bool) {
         let mac = member(2, "Mac", "full");
         let shared = Shared::for_test("Heimserver", key(1), vec![network(vec![mac.clone()])]).await;
         let (_, mut sent) = shared.link(&id(2));
         let (events, rx) = mpsc::channel(64);
         let (state, _states) = watch::channel(RoomState::Running);
         let (_cancel, cancelled) = watch::channel(false);
-        let work = WorkOptions { approve: false, minutes: 1, tokens: 0 };
+        let work = WorkOptions { approve, minutes: 1, tokens: 0 };
         tokio::spawn(run_opener(shared.clone(), "cc33".into(), "Plan it".into(), vec![mac], 3, 1_000_000, false, None, None, work, None, rx, state, cancelled));
         let say = |kind: &str, text: &str, n: u32| {
             let msg = Msg::Say { room_id: "cc33".into(), kind: kind.into(), text: text.into(), tokens: 0, extra_turns: 0, package: None, n };

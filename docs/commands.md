@@ -17,6 +17,7 @@ While a room runs:
 | Command | |
 |---|---|
 | `agora rooms`, `agora watch <room>` | list rooms and invitations; follow one live |
+| `agora rooms <room>` | all of an invitation, or of the work that waits for your go |
 | `agora accept <room>` | take an invitation, unless `agora trust <name> --level 2` lets that peer's invitations through |
 | `agora say <room> "<text>"` | say something as a human, or answer when the agents ask you |
 | `agora wait <room>` | the result of a room that paused for your answer |
@@ -24,9 +25,9 @@ While a room runs:
 | `agora discuss … --model fable` | the model every Claude session of the room uses; default is each machine's own |
 | `agora discuss … --turns N --tokens N --lean` | turns per peer; token budget; discuss without tools |
 | `agora discuss … --approve` | wait for your go once the peers agreed on a split, before anyone starts working |
-| `agora go <room>` | start the work as agreed; on a machine a package waits on: build it |
+| `agora go <room>` | start the work as agreed; on a machine a package or a task waits on: start it |
 | `agora say <room> "<what to change>"` | instead of the go: send the split back to the peers |
-| `agora cancel <room>` | close the room without the work; on a machine a package waits on: refuse it |
+| `agora cancel <room>` | close the room without the work; on a machine a package or a task waits on: refuse it |
 | `agora discuss … --work-minutes N --work-tokens N` | minutes one package may take (60); tokens of the work phase after which no further package starts |
 
 The shared memory and what happened:
@@ -35,7 +36,7 @@ The shared memory and what happened:
 |---|---|
 | `agora remember "<text>" --title "<title>" --importance high` | save a fact on all peers |
 | `agora memory`, `agora memory show <id>`, `agora forget <id>` | list, read, remove |
-| `agora block add "<term>"` | never let this text leave this machine: not into the shared memory, and not to a peer in a question, a task, a diff or a room |
+| `agora block add "<term>"` | never let this text leave this machine: not into the shared memory, and not to a peer in a question, a task, a diff, the address of a project or a room |
 | `agora obsidian <folder>` | connect the memory with an Obsidian vault, in both directions |
 | `agora events`, `agora notify '<command>'` | what happened; run a command for every event, for example to message your phone |
 | `agora stats`, `agora bench` | what the rooms cost; what a session costs on this machine |

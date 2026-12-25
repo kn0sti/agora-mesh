@@ -78,10 +78,45 @@ check "and tells it neither the token nor what it was going to say" '! grep -q -
 check "it starts its own daemon instead" 'a status | grep -q "peer .Mac." && [ "$(field "$T/a" port)" != "$PORT" ]'
 kill "$helper"; wait "$helper" 2>/dev/null; helper=
 
+# A peer whose work waits for a go on this machine.
+TICKET="$(a open | grep -o 'agora1[a-z0-9]*')"
+b join "$TICKET" >/dev/null
+wait_for 30 'a status | grep -q "join request"'; a approve Heimserver >/dev/null
+wait_for 30 'a status | grep -q "Heimserver *online" && b status | grep -q "Mac *online"'
+b trust Mac --level 2 --work ask >/dev/null
+a delegate "Tidy the notes" --with Heimserver --project none > "$T/task" 2>&1 & job=$!
+check "a task of such a peer waits, and no session has started" 'wait_for 20 "b rooms | grep -q \"a task from .Mac. waits for your go\"" && [ ! -f "$T/b/fake-args.log" ]'
+check "the human can read what it asks for" 'b rooms | grep -q "| Tidy the notes"'
+b go "$(b rooms | sed -n 's/^room \([a-z0-9]*\) .*/\1/p')" >/dev/null
+wait "$job"
+check "the go starts it, and the report arrives" 'grep -q "Did the task" "$T/task" && tail -1 "$T/b/fake-args.log" | grep -q -- "--permission-mode auto"'
+a delegate "Tidy the notes" --with Heimserver --project none > "$T/refused" 2>&1 & job=$!
+wait_for 20 'b rooms | grep -q "waits for your go"'
+b cancel "$(b rooms | sed -n 's/^room \([a-z0-9]*\) .*/\1/p')" >/dev/null
+wait "$job"
+check "a task that is refused is not started, and the peer is told" 'grep -q "a human on Heimserver refused the task" "$T/refused" && [ "$(grep -c . "$T/b/fake-args.log")" = 1 ]'
+a ask "What is the deadline?" --with Heimserver --project none > "$T/question" 2>&1
+check "a question of such a peer is answered by a session that only reads" 'grep -q "The deadline is Friday" "$T/question" && tail -1 "$T/b/fake-args.log" | grep -q -- "--tools Read,Grep,Glob"'
+
+# An invitation is accepted with the rights of now.
+b trust Mac --level 1 --work auto >/dev/null
+a delegate "Tidy the notes" --with Heimserver --project none > "$T/limited" 2>&1 & job=$!
+wait_for 20 'b rooms | grep -q "invitation"'
+b trust Mac --rights read >/dev/null
+b accept "$(b rooms | sed -n 's/^invitation \([a-z0-9]*\) .*/\1/p')" > "$T/accept" 2>&1
+wait "$job"
+check "rights that were lowered count for an invitation that waited" 'grep -q "a task of .Mac., with rights read" "$T/accept" && tail -1 "$T/b/fake-args.log" | grep -q -- "--tools Read,Grep,Glob"'
+
+# The block list and the address of a project.
+mkdir -p "$T/repo"
+git -C "$T/repo" init -q && git -C "$T/repo" remote add origin https://example.org/zorvex/shop.git
+a block add "Zorvex" >/dev/null
+check "a project whose address has a blocked term is not named to a peer" '(cd "$T/repo" && a ask "What is the deadline?" --with Heimserver 2>&1) | grep -q "not sent: the address of this project.*--project none"'
+
 if [ "$fail" = 0 ]; then
   echo "ALL PASSED"
 else
-  echo "--- heard"; cat "$T/heard"
+  for f in heard task refused question limited accept; do echo "--- $f"; cat "$T/$f" 2>/dev/null; done
   echo "--- daemon log a"; tail -15 "$T/a/daemon.log"
   echo "--- daemon log b"; tail -15 "$T/b/daemon.log"
 fi

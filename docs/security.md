@@ -8,13 +8,23 @@ Connect only machines and people you trust with a shell on your computer. Connec
 |---|---|
 | `agora trust <name> --rights read` | this peer's sessions here may only read |
 | `agora trust <name> --rights talk` | this peer's sessions here get no tools |
-| `agora trust <name> --work ask` | a work package from a room this peer opened waits for your `agora go` before it is built here |
+| `agora trust <name> --work ask` | a work package from a room this peer opened, or a task it delegates, waits for your `agora go` before a session starts on it; its questions and discussions only read |
 | `agora discuss … --approve` | a room you open waits for your go once the peers agreed on a split |
-| `agora revoke <name>` | remove a peer |
+| `agora revoke <name>` | remove a peer; it stays out until you approve it again on this machine |
 | `agora panic` | stop every room and its session on this machine |
 
-**A go before the work.** By default a room that agreed on a split starts working at once, and a package that lands on your machine is built on arrival. Two switches put a human in between: `agora discuss --approve` on the machine that opens a room, and `agora trust <name> --work ask` on a machine that receives packages from that peer. Until the go nothing is changed anywhere.
+**A go before the work.** By default a room that agreed on a split starts working at once, and a package that lands on your machine is built on arrival. Two switches put a human in between: `agora discuss --approve` on the machine that opens a room, and `agora trust <name> --work ask` on a machine that receives work from that peer. Until the go, nothing is changed on the machine with the switch: the sessions it starts for that room or that peer only read. `agora rooms` shows what you decide about, with all that the session will be told.
+
+**Before you accept an invitation**, look at it with `agora rooms`: it shows who sent it, whether it is a room, a question or a task, and the text. It is accepted with the rights the peer has at that moment, so `agora trust <name> --rights read` before `agora accept` counts.
+
+**Limits hold for a peer, not for a name.** A peer with limited rights cannot add a second identity that has more, take others out of your network, or go by the name of another one. A peer that somebody else in the network approved starts with the lowest rights you have given any member there; `agora events` tells you when that happens, and `agora trust` changes it.
+
+**When you approve a machine**, compare all eight words. Machines on 0.6.1 or older show the first four only, and four are too few to rule out somebody between the two machines: update them first. `agora approve <name> --words "<words>"` approves only the request that has these words.
 
 Claude Code on Anthropic's service checks what a session does in its `auto` permission mode. Nothing does that on another model or in another agent, so such a peer only reads while a room discusses and gets its tools when the work phase starts. See [other agents and other models](other-agents.md) before you let one work.
+
+**Other users of your machine** cannot read `~/.agora`, which holds the room logs, the shared memory and your key, and cannot give the daemon commands. They can connect to its port on 127.0.0.1 and so make a command wait.
+
+**Reporting a problem:** use GitHub's private vulnerability reporting on this repository, not a public issue.
 
 [Back to the README](../README.md)
