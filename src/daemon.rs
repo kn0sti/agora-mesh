@@ -1088,7 +1088,7 @@ fn member_of(shared: &Shared, network: &str, peer: &str) -> bool {
 /// know. `admit` is true for PEER_APPROVE, which may turn a joining network
 /// active. Returns false if the peer is no member any more, or this machine is not.
 fn take_members(shared: &Shared, from: &str, network: &str, list: Vec<Member>, version: u64, admit: bool, tx: &mpsc::UnboundedSender<Msg>) -> Result<bool> {
-    let (change, sender, ours) = {
+    let (change, before, sender, ours) = {
         let mut state = shared.state.lock().unwrap();
         let known = |state: &State| state.network(network).and_then(|n| n.peers.iter().find(|m| m.id == from)).map(|m| m.name.clone());
         let count = |state: &State| state.network(network).map(|n| (n.version, n.seen));
@@ -1105,8 +1105,8 @@ fn take_members(shared: &Shared, from: &str, network: &str, list: Vec<Member>, v
         if change != members::Change::default() || count(&state) != counted {
             state.save()?;
         }
-        let sender = known(&state).or(before).unwrap_or_else(|| short(from).to_string());
-        (change, sender, members_msg(&state, &shared.me, network))
+        let sender = known(&state).or(before.clone()).unwrap_or_else(|| short(from).to_string());
+        (change, before, sender, members_msg(&state, &shared.me, network))
     };
     let names = |list: &[String]| {
         let shown = list.iter().take(5).map(|n| format!("\"{n}\"")).collect::<Vec<_>>().join(", ");
@@ -1119,7 +1119,8 @@ fn take_members(shared: &Shared, from: &str, network: &str, list: Vec<Member>, v
     } else {
         if !change.added.is_empty() {
             let rights = change.added.iter().map(|m| m.rights.as_str()).collect::<HashSet<_>>().into_iter().collect::<Vec<_>>().join(" or ");
-            news.push(format!("the list of \"{sender}\" added {}, with rights {rights} on this machine (agora trust <name> changes them)", of(&change.added)));
+            let how = if before.is_none() { "this machine is a member now, with".to_string() } else { format!("the list of \"{sender}\" added") };
+            news.push(format!("{how} {}; rights {rights} on this machine (agora trust <name> changes them)", of(&change.added)));
         }
         if !change.removed.is_empty() {
             news.push(format!("the list of \"{sender}\" removed {}", of(&change.removed)));
@@ -2035,6 +2036,7 @@ impl Shared {
         Arc::new(Shared::new(endpoint, state, secret))
     }
 
+    #[cfg(unix)]
     pub fn waiting_in(&self, room: &str) -> Option<(u64, String, String)> {
         self.waiting.lock().unwrap().get(room).map(|w| (w.number, w.what.clone(), w.details.clone()))
     }
@@ -2144,7 +2146,7 @@ mod peer_tests {
         assert!(apply(&shared, &id(3), NET, &laptop, members(&[(1, "Heimserver"), (3, "Laptop"), (4, "Desktop")], 6)).unwrap());
         assert!(member(&shared, &id(2)).is_some());
         assert_eq!(member(&shared, &id(4)).unwrap().rights, "talk");
-        assert!(home.read("events.log").contains("added \"Desktop\", with rights talk"));
+        assert!(home.read("events.log").contains("added \"Desktop\"; rights talk"));
         // A list without this machine ends the link to its sender, not the network.
         assert!(!apply(&shared, &id(3), NET, &laptop, members(&[(3, "Laptop")], 7)).unwrap());
         assert!(member(&shared, &id(2)).is_some() && member(&shared, &id(3)).is_none());

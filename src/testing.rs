@@ -30,6 +30,7 @@ impl Home {
 
     /// Sessions of this test run on the scripted stand-in for Claude. The
     /// arguments of every start are in the file `fake-args.log`.
+    #[cfg(unix)]
     pub fn with_fake_sessions(self) -> Home {
         let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-claude.sh");
         let toml = format!("default = \"fake\"\n[profile.fake]\nkind = \"claude\"\ncommand = [\"bash\", {script:?}]\n[profile.fake.env]\nAGORA_HOME = {:?}\n", self.0);

@@ -169,6 +169,7 @@ If you try one of these, [report how it went](https://github.com/kn0sti/agora-me
 ## Learn more
 
 - [How it works](docs/how-it-works.md) and the full [architecture](ARCHITECTURE.md)
+- [What changed](CHANGELOG.md)
 - [Other agents and models](docs/other-agents.md), including what has actually run
 - [What was measured](docs/measurements/README.md), with the honest comparisons
 - [Accounts, plans and terms](docs/accounts-and-terms.md): read this before you share a room with someone else
