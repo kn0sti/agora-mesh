@@ -12,6 +12,7 @@ mod session;
 mod state;
 #[cfg(test)]
 mod testing;
+mod text;
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
@@ -219,8 +220,8 @@ enum Cmd {
     },
     /// Wait for the result of a room that paused for a human
     Wait { room: String },
-    /// List running rooms and open invitations
-    Rooms,
+    /// List running rooms and open invitations, or show all of one that waits for you
+    Rooms { room: Option<String> },
     /// Accept a room invitation
     Accept { room: String },
     /// Decline a room invitation
@@ -389,7 +390,7 @@ fn main() -> Result<()> {
         Cmd::Trust { name, level, rights, work } => call("trust", &[("name", name), ("level", level), ("rights", rights), ("work", work)]),
         Cmd::Go { room } => call("go", &[("room", room)]),
         Cmd::Cancel { room } => call("cancel", &[("room", room)]),
-        Cmd::Rooms => call("rooms", &[]),
+        Cmd::Rooms { room } => call("rooms", &[("room", room.unwrap_or_default())]),
         Cmd::Accept { room } => call("accept", &[("room", room)]),
         Cmd::Decline { room } => call("decline", &[("room", room)]),
         Cmd::Say { room, text, turns } => call("say", &[("room", room), ("text", text), ("turns", turns)]),
@@ -509,11 +510,13 @@ fn call(cmd: &str, args: &[(&str, String)]) -> Result<()> {
     let mut line = String::new();
     BufReader::new(stream).read_line(&mut line)?;
     let resp: Response = serde_json::from_str(&line).map_err(|_| anyhow!("the daemon gave no valid answer"))?;
+    // Much of what the daemon answers was written on another machine.
+    let text = text::clean(&resp.text);
     if resp.ok {
-        say!("{}", resp.text.trim_end());
+        say!("{}", text.trim_end());
         Ok(())
     } else {
-        bail!("{}", resp.text)
+        bail!("{text}")
     }
 }
 
@@ -558,7 +561,7 @@ fn events(follow: bool) -> Result<()> {
     let show = |line: &str| {
         let mut parts = line.splitn(3, '\t');
         if let (Some(_), Some(kind), Some(text)) = (parts.next(), parts.next(), parts.next()) {
-            say!("[agora] {kind}: {text}");
+            say!("[agora] {kind}: {}", text::clean(text));
         }
     };
     let text = std::fs::read_to_string(&path).unwrap_or_default();
@@ -614,7 +617,7 @@ fn stats() -> Result<()> {
             n("tokens_out"),
             all,
             n("duration_s"),
-            v["reason"].as_str().unwrap_or("?")
+            text::one_line(v["reason"].as_str().unwrap_or("?"), 80)
         );
         sum_in += n("tokens_in");
         sum_out += n("tokens_out");
@@ -636,7 +639,7 @@ fn watch(room: &str) -> Result<()> {
         let done = dir.join("result.md").exists();
         let text = std::fs::read_to_string(&log)?;
         if text.len() > shown {
-            print!("{}", &text[shown..]);
+            print!("{}", text::clean(&text[shown..]));
             std::io::stdout().flush()?;
             shown = text.len();
         }

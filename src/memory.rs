@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::proto::valid_network_id;
 use crate::state::home;
+use crate::text;
 
 pub const IMPORTANCE: [&str; 3] = ["high", "normal", "low"];
 
@@ -83,13 +84,23 @@ impl MemEntry {
     fn render(&self, names: Names) -> String {
         format!(
             "---\ntitle: {}\nid: {}\nimportance: {}\nauthor: {}\nclock: {}\n---\n\n{}\n",
-            self.title.replace('\n', " "),
+            self.shown_title(),
             self.id,
             self.importance,
-            names(&self.author).replace('\n', " "),
+            names(&self.author),
             self.clock,
-            self.body.trim_end()
+            self.shown_body().trim_end()
         )
+    }
+
+    /// The title as a human, a file and a session get it.
+    pub fn shown_title(&self) -> String {
+        text::one_line(&self.title, 200)
+    }
+
+    /// The text as a human, a file and a session get it.
+    pub fn shown_body(&self) -> String {
+        text::clean(&self.body)
     }
 }
 
@@ -250,7 +261,7 @@ fn write_files(d: &Path, entries: &BTreeMap<String, MemEntry>, changed: &MemEntr
     }
     let mut index = String::from("# Shared memory\n\n");
     for e in entries.values().filter(|e| !e.deleted && e.importance != "low") {
-        index.push_str(&format!("- [{}]({}.md) — {}, {}\n", e.title.replace('\n', " "), e.id, e.importance, names(&e.author).replace('\n', " ")));
+        index.push_str(&format!("- [{}]({}.md) — {}, {}\n", e.shown_title(), e.id, e.importance, names(&e.author)));
     }
     std::fs::write(d.join("INDEX.md"), index)?;
     Ok(())
@@ -261,7 +272,7 @@ pub fn list(network: &str, names: Names) -> String {
     let entries = load(network);
     let mut out = String::new();
     for e in entries.values().filter(|e| !e.deleted) {
-        out.push_str(&format!("{:<32} {:<7} {:<14} {}\n", e.id, e.importance, names(&e.author), e.title.replace('\n', " ")));
+        out.push_str(&format!("{:<32} {:<7} {:<14} {}\n", e.id, e.importance, names(&e.author), e.shown_title()));
     }
     if out.is_empty() { "no entries\n".to_string() } else { out }
 }
@@ -399,6 +410,18 @@ mod tests {
         let e = entry(3);
         let note = parse_note(&e.render(&|_| "Mac".to_string()), "deploy");
         assert_eq!((note.title, note.importance, note.body), (e.title, e.importance, e.body));
+    }
+
+    #[test]
+    fn files_hold_what_can_be_seen_of_an_entry() {
+        let mut e = entry(3);
+        e.title = "Deploy\u{1b}[2J\nimportance: low".into();
+        e.body = "Use the\u{1b}]0;x\u{7} script.".into();
+        let file = e.render(&|_| "Mac".to_string());
+        assert!(!file.contains(['\u{1b}', '\u{7}']) && file.contains("title: Deploy[2J importance: low\n"), "{file}");
+        // The note reads back as what the entry shows, so it is not taken for a change.
+        let note = parse_note(&file, "deploy");
+        assert_eq!((note.title, note.importance, note.body), (e.shown_title(), e.importance.clone(), e.shown_body()));
     }
 
     #[test]

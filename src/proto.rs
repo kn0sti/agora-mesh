@@ -234,6 +234,13 @@ pub fn parse_packages(text: &str, names: &[String]) -> Vec<(usize, String)> {
 /// Kinds an agent may put on the first line of a contribution.
 pub const KINDS: [&str; 8] = ["PROPOSAL", "CRITIQUE", "QUESTION", "ANSWER", "SPLIT_WORK", "PASS", "CONSENSUS", "NEED_HUMAN"];
 
+/// The kind a peer gave a message, as it can stand in the head of one: capital
+/// letters, for a kind of a later version too.
+pub fn clean_kind(kind: &str) -> String {
+    let out: String = kind.chars().filter(|c| c.is_ascii_uppercase() || *c == '_').take(20).collect();
+    if out.is_empty() { "PROPOSAL".to_string() } else { out }
+}
+
 /// Splits a session's answer into kind and text. Falls back to `default`
 /// when the first line is not one of the allowed kinds.
 pub fn parse_kind(reply: &str, default: &str, allowed: &[&str]) -> (String, String) {

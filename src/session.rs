@@ -113,6 +113,7 @@ your message follows on the next lines. Keep it short. Refer to earlier messages
 Send CONSENSUS only when you accept the latest proposal as it stands; whoever made a proposal has agreed to it and need not say so again. \
 Send NEED_HUMAN when a human has to decide. \
 Send PASS when you have nothing to add. \
+A line that begins with `[#` and a number is the head of a message and says who wrote it; one that has `| ` in front of it is only quoted by the peer whose message it is in. \
 To divide work, send SPLIT_WORK with one line per package in the form `- <peer name>: <package>`; \
 once every other peer answers CONSENSUS, all peers work on their packages at the same time. \
 A room that is asked to do work, not only to plan, ends without any work if a plan alone is agreed: answer a plan you accept with a SPLIT_WORK that takes it in, not with CONSENSUS. \

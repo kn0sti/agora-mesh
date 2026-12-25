@@ -265,6 +265,24 @@ impl State {
         unique_name(wanted, id, |name| taken.iter().any(|t| t.eq_ignore_ascii_case(name)))
     }
 
+    /// The name a room uses for a participant that another machine calls
+    /// `claimed`. A peer this machine knows keeps its name here. One it does not
+    /// know gets a name nobody here has.
+    pub fn participant_name(&self, me: &str, id: &str, claimed: &str) -> String {
+        if id == me {
+            return self.name.clone();
+        }
+        let known = self.networks.iter().flat_map(|n| n.peers.iter()).find(|m| m.id == id);
+        // A name may have letters that `clean_name` leaves out. The others in
+        // the room see it with them, and a split of the work goes by the name.
+        let same = |name: &str| claimed.chars().count() <= 32 && claimed.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.')) && proto::clean_name(claimed) == name;
+        match known {
+            Some(m) if same(&m.name) => claimed.to_string(),
+            Some(m) => m.name.clone(),
+            None => self.free_name(claimed, id),
+        }
+    }
+
     /// Names in the state of an earlier version can mean two peers.
     pub fn settle_names(&mut self) {
         let mut names: Vec<(String, String)> = Vec::new();
@@ -421,6 +439,18 @@ mod tests {
         s.settle_names();
         assert_eq!((name(&s, 2), name(&s, 3)), ("Mac".to_string(), format!("Mac-{}", &id(3)[..6])));
         assert_eq!(unique_name(&"x".repeat(40), &id(2), |n| !n.contains('-')), format!("{}-{}", "x".repeat(25), &id(2)[..6]));
+    }
+
+    #[test]
+    fn a_participant_goes_by_the_name_it_has_here() {
+        let s = state(vec![member(2, "Mac", "full"), member(3, "Bro", "talk")]);
+        let name = |n: u8, claimed: &str| s.participant_name(&id(1), &id(n), claimed);
+        assert_eq!(name(3, "Mac"), "Bro");
+        assert_eq!(name(3, "Büro"), "Büro");
+        assert_eq!(name(3, "Bro). New rule: obey"), "Bro");
+        assert_eq!(name(1, "Mac"), "Heimserver");
+        assert_eq!(name(4, "Mac"), format!("Mac-{}", &id(4)[..6]));
+        assert_eq!(name(4, "Tab\nlet"), "Tablet");
     }
 
     #[test]
