@@ -403,8 +403,8 @@ mod tests {
 
     #[test]
     fn blocked_terms_are_found_without_regard_to_case() {
-        let list = vec!["Weber".to_string(), " ".to_string()];
-        assert_eq!(blocked(&list, "Angebot für WEBER GmbH"), Some("Weber"));
+        let list = vec!["Zorvex".to_string(), " ".to_string()];
+        assert_eq!(blocked(&list, "Angebot für ZORVEX GmbH"), Some("Zorvex"));
         assert_eq!(blocked(&list, "nothing here"), None);
     }
 }

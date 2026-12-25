@@ -42,9 +42,9 @@ a remember "Scratch thought." --title "Scratch note" --importance low >/dev/null
 check "low importance goes to the archive, not the index" 'wait_for 10 "[ -f \"$T/b/shared/$NET/archive/scratch-note.md\" ]" && ! grep -q "Scratch" "$T/b/shared/$NET/INDEX.md"'
 
 # Block list
-a block add "Weber" >/dev/null
-check "text with a blocked term is refused" '! a remember "Offer for weber GmbH" --title "Offer" >/dev/null 2>&1 && ! a memory | grep -q "^offer "'
-check "the refusal names the term" 'a remember "Offer for weber GmbH" --title "Offer" 2>&1 | grep -q "block list"'
+a block add "Zorvex" >/dev/null
+check "text with a blocked term is refused" '! a remember "Offer for zorvex GmbH" --title "Offer" >/dev/null 2>&1 && ! a memory | grep -q "^offer "'
+check "the refusal names the term" 'a remember "Offer for zorvex GmbH" --title "Offer" 2>&1 | grep -q "block list"'
 
 # Obsidian mirror
 mkdir -p "$T/vault"
@@ -61,7 +61,7 @@ sleep 3
 printf '\nRestore tests are on Fridays.\n' >> "$T/vault/agora/$NET/backup-plan.md"
 check "a change made in the vault replaces the entry on all peers" 'wait_for 20 "b memory show backup-plan | grep -q \"Restore tests\""'
 check "an entry that came from a peer is not imported back as a change" '[ "$(ls "$T/a/shared/$NET/history" | grep -c "^remote-note")" = 0 ]'
-printf 'Offer for Weber, 4200 EUR.\n' > "$T/vault/agora/$NET/Offer.md"
+printf 'Offer for Zorvex, 4200 EUR.\n' > "$T/vault/agora/$NET/Offer.md"
 sleep 7
 check "a note with a blocked term stays out of the shared memory" '! a memory | grep -q "^offer " && ! b memory | grep -q "^offer "'
 
