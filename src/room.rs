@@ -382,7 +382,19 @@ pub async fn run_opener(
     let mut participants = vec![me.clone()];
     participants.extend(joiners.iter().cloned());
     for j in &joiners {
-        let invite = Msg::RoomInvite { room_id: room_id.clone(), topic: topic.clone(), turn_budget: turns, token_budget, project: project.as_ref().map(|(url, _)| url.clone()), participants: participants.clone(), mode: String::new(), catch_up: None, seq: 0, lean, model: model.clone() };
+        let invite = Msg::RoomInvite {
+            room_id: room_id.clone(),
+            topic: topic.clone(),
+            turn_budget: turns,
+            token_budget,
+            project: project.as_ref().map(|(url, _)| url.clone()),
+            participants: participants.clone(),
+            mode: String::new(),
+            catch_up: None,
+            seq: 0,
+            lean,
+            model: model.clone(),
+        };
         if !shared.send_to(&j.id, invite) {
             bail!("peer \"{}\" is offline", j.name);
         }
@@ -465,10 +477,16 @@ pub async fn run_opener(
     append(&room.dir, "log.md", &format!("\n---\nClosed: {reason}. This peer: {stats}."));
     std::fs::write(room.dir.join("result.md"), &result)?;
     let total = room.total_tokens();
-    let peers: serde_json::Map<String, serde_json::Value> =
-        room.joiners.iter().map(|j| (j.name.clone(), room.joiner_tokens.get(&j.id).copied().unwrap_or(0).into())).collect();
+    let peers: serde_json::Map<String, serde_json::Value> = room.joiners.iter().map(|j| (j.name.clone(), room.joiner_tokens.get(&j.id).copied().unwrap_or(0).into())).collect();
     write_stats(&room.dir, &room.room_id, &topic, "opened", &reason, room.log.len(), &room.session, Some((total, peers)), started.elapsed());
-    let closing = outcome.map(|(reason, result)| format!("{result}\n\n[room {} closed: {reason}; {} messages; this peer: {stats}; all peers: {total} tokens; took {}s]", room.room_id, room.log.len(), started.elapsed().as_secs()))?;
+    let closing = outcome.map(|(reason, result)| {
+        format!(
+            "{result}\n\n[room {} closed: {reason}; {} messages; this peer: {stats}; all peers: {total} tokens; took {}s]",
+            room.room_id,
+            room.log.len(),
+            started.elapsed().as_secs()
+        )
+    })?;
     // What `agora wait` prints when it is asked after the room has closed.
     std::fs::write(room.dir.join("closing.md"), &closing)?;
     Ok(closing)
@@ -672,7 +690,12 @@ A line that starts with \"Checked on\" was added by that machine's daemon from g
                 pkgs[i].owner = t.id.clone();
                 pkgs[i].taken_from = Some(old.name.clone());
                 pkgs[i].state = PkgState::Open;
-                self.publish(&me, "HANDOVER", &format!("#{} {} goes from {} to {}: {} {why}. Branch: {}", pkgs[i].id, pkgs[i].title, old.name, t.name, old.name, pkgs[i].branch), None);
+                self.publish(
+                    &me,
+                    "HANDOVER",
+                    &format!("#{} {} goes from {} to {}: {} {why}. Branch: {}", pkgs[i].id, pkgs[i].title, old.name, t.name, old.name, pkgs[i].branch),
+                    None,
+                );
             }
             None => {
                 pkgs[i].state = PkgState::Blocked;
@@ -732,7 +755,15 @@ A line that starts with \"Checked on\" was added by that machine's daemon from g
                     mine = Some(i);
                 } else {
                     let p = &pkgs[i];
-                    let work = Msg::Work { room_id: self.room_id.clone(), package: p.id, title: p.title.clone(), branch: p.branch.clone(), taken_from: p.taken_from.clone(), minutes: self.work.minutes, note: p.note.clone() };
+                    let work = Msg::Work {
+                        room_id: self.room_id.clone(),
+                        package: p.id,
+                        title: p.title.clone(),
+                        branch: p.branch.clone(),
+                        taken_from: p.taken_from.clone(),
+                        minutes: self.work.minutes,
+                        note: p.note.clone(),
+                    };
                     self.assigned.insert(owner.clone(), work.clone());
                     self.shared.send_to(&owner, work);
                 }
@@ -937,12 +968,10 @@ A line that starts with \"Checked on\" was added by that machine's daemon from g
             };
             let (who, text, extra) = match ev {
                 Some(RoomEvent::Human(text, extra)) => (self.me.clone(), text, extra),
-                Some(RoomEvent::Remote(p, Msg::Say { kind, text, extra_turns, .. })) if kind == "HUMAN" => {
-                    match self.joiners.iter().find(|j| j.id == p).cloned() {
-                        Some(j) => (j, text, extra_turns),
-                        None => continue,
-                    }
-                }
+                Some(RoomEvent::Remote(p, Msg::Say { kind, text, extra_turns, .. })) if kind == "HUMAN" => match self.joiners.iter().find(|j| j.id == p).cloned() {
+                    Some(j) => (j, text, extra_turns),
+                    None => continue,
+                },
                 // `agora cancel`: no answer will come.
                 Some(RoomEvent::Cancel) => {
                     let _ = self.state.send(RoomState::Running);
@@ -1101,7 +1130,12 @@ A line that starts with \"Checked on\" was added by that machine's daemon from g
     async fn own_turn(&mut self, ask: &str) -> Result<String> {
         self.drain()?;
         // Asked twice without a log entry in between, there is nothing new to tell.
-        let mut news: String = self.log[self.seen.min(self.log.len())..].iter().filter(|e| e.kind != "TURN" && !(e.from == self.me.id && own_words(&e.kind))).map(render).collect::<Vec<_>>().join("\n");
+        let mut news: String = self.log[self.seen.min(self.log.len())..]
+            .iter()
+            .filter(|e| e.kind != "TURN" && !(e.from == self.me.id && own_words(&e.kind)))
+            .map(render)
+            .collect::<Vec<_>>()
+            .join("\n");
         self.seen = self.log.len();
         news = format!("{}{news}", memory_notes(&self.shared, &mut self.notice_idx));
         let reply = self.session.turn(&format!("{news}\n{ask}")).await;
@@ -1371,7 +1405,11 @@ pub async fn run_joiner(shared: Arc<Shared>, invite: Invite, mut rx: mpsc::Recei
         let prompt = if invite.mode == "task" {
             session.timeout = WORK_TIMEOUT;
             let how = if has_clone {
-                format!(" Work on the branch `agora/{}/{}`: create it from the current HEAD, commit on it, and push it to origin if you are allowed to.", invite.room_id, my_name.to_lowercase())
+                format!(
+                    " Work on the branch `agora/{}/{}`: create it from the current HEAD, commit on it, and push it to origin if you are allowed to.",
+                    invite.room_id,
+                    my_name.to_lowercase()
+                )
             } else {
                 String::new()
             };
@@ -1471,9 +1509,15 @@ This answer needs no kind on the first line.{project_note}\n\nQuestion: {}",
                 }
                 let briefing = news.iter().any(|e| e.kind == "BRIEF");
                 let ask = if briefing {
-                    format!("Topic: {}{project_note}\n\nBriefing: your turn. First line: KNOWN_MISSING. Say briefly what you already know about this and what you are missing to take part. Do not propose anything yet; the discussion starts after the opener has answered.", invite.topic)
+                    format!(
+                        "Topic: {}{project_note}\n\nBriefing: your turn. First line: KNOWN_MISSING. Say briefly what you already know about this and what you are missing to take part. Do not propose anything yet; the discussion starts after the opener has answered.",
+                        invite.topic
+                    )
                 } else if let Some(before) = catch_up.take() {
-                    format!("Topic: {}{project_note}\n\nYou join this room while it is running. What was said before you joined:\n{before}\n\nYour turn ({my_left} turns left).", invite.topic)
+                    format!(
+                        "Topic: {}{project_note}\n\nYou join this room while it is running. What was said before you joined:\n{before}\n\nYour turn ({my_left} turns left).",
+                        invite.topic
+                    )
                 } else {
                     let critic = if !criticized && is_critic(&news, &me) { CRITIC } else { "" };
                     format!("Your turn ({my_left} turns left).{critic}")

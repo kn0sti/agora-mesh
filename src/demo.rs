@@ -22,7 +22,8 @@ const TOPIC: &str = "Add a /health endpoint to the service, with a test";
 const ROOM_TIMEOUT: Duration = Duration::from_secs(180);
 
 const SERVICE: &str = "def hello():\n    return 200, {\"message\": \"hello\"}\n\n\nROUTES = {\"/\": hello}\n";
-const SERVICE_DONE: &str = "def hello():\n    return 200, {\"message\": \"hello\"}\n\n\ndef health():\n    return 200, {\"status\": \"ok\"}\n\n\nROUTES = {\"/\": hello, \"/health\": health}\n";
+const SERVICE_DONE: &str =
+    "def hello():\n    return 200, {\"message\": \"hello\"}\n\n\ndef health():\n    return 200, {\"status\": \"ok\"}\n\n\nROUTES = {\"/\": hello, \"/health\": health}\n";
 const TEST: &str = "from service import ROUTES\n\n\ndef test_health():\n    assert ROUTES[\"/health\"]() == (200, {\"status\": \"ok\"})\n";
 
 /// The directory to remove when the demo ends, also after Ctrl-C.
@@ -69,7 +70,8 @@ fn reply(me: &str, line: &str) -> String {
     } else if line.contains("fill the gaps") {
         "ANSWER\nStatus 200 and the body {\"status\": \"ok\"}.".into()
     } else if line.contains("you are its critic") {
-        "CRITIQUE\nWeak point: the split does not fix the response. If each of us guesses, the endpoint and its test can disagree. Write the exact return value into both packages.".into()
+        "CRITIQUE\nWeak point: the split does not fix the response. If each of us guesses, the endpoint and its test can disagree. Write the exact return value into both packages."
+            .into()
     } else if line.contains("Your turn") {
         if line.contains("· CRITIQUE") {
             split(", returning (200, {\"status\": \"ok\"})", ", expecting (200, {\"status\": \"ok\"})")
@@ -261,10 +263,7 @@ pub fn run(fast: bool, keep: bool) -> Result<()> {
     std::fs::write(root.join("gitconfig"), "[user]\n\tname = agora demo\n\temail = demo@example.invalid\n[init]\n\tdefaultBranch = main\n[commit]\n\tgpgsign = false\n")?;
 
     let delay = if fast { 0 } else { 1200 };
-    let peers = [
-        Peer { name: OPENER, home: root.join("laptop"), root: root.clone(), delay },
-        Peer { name: JOINER, home: root.join("desktop"), root: root.clone(), delay },
-    ];
+    let peers = [Peer { name: OPENER, home: root.join("laptop"), root: root.clone(), delay }, Peer { name: JOINER, home: root.join("desktop"), root: root.clone(), delay }];
     on_interrupt(peers.iter().map(|p| p.home.clone()).collect(), std::env::current_exe()?);
     let cleanup = Cleanup { peers: &peers, keep };
     let result = play(&peers, &root, &style, fast);
@@ -310,9 +309,7 @@ fn play(peers: &[Peer; 2], root: &Path, style: &Style, fast: bool) -> Result<()>
     println!("  {} asks to join. Both screens show the same four words: {}", style.peer(JOINER).trim_end(), style.bold(&words));
     pause(900);
     a.run(&["approve", JOINER, "--level", "2"])?;
-    wait_until("the connection", 60, || {
-        online(&a.run(&["status"]).unwrap_or_default(), JOINER) && online(&b.run(&["status"]).unwrap_or_default(), OPENER)
-    })?;
+    wait_until("the connection", 60, || online(&a.run(&["status"]).unwrap_or_default(), JOINER) && online(&b.run(&["status"]).unwrap_or_default(), OPENER))?;
     b.run(&["trust", OPENER, "--level", "2"])?;
     println!("  The demo approves it for you. Normally this is your decision.");
     println!("  The link is encrypted end to end, and neither side is in charge.");

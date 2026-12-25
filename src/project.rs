@@ -133,8 +133,15 @@ pub fn handover_note(who: &str, branch: &str, f: &BranchFacts) -> String {
 /// Fetches one branch from origin, giving up after 20 seconds and never asking for a password.
 fn fetch(dir: &Path, branch: &str) {
     use std::process::Stdio;
-    let child = Command::new("git").arg("-C").arg(dir).args(["fetch", "-q", "origin", branch])
-        .env("GIT_TERMINAL_PROMPT", "0").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    let child = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["fetch", "-q", "origin", branch])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
     let Ok(mut child) = child else { return };
     for _ in 0..200 {
         if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
@@ -182,7 +189,8 @@ mod branch_tests {
     fn a_report_says_what_git_says() {
         let none = BranchFacts { head: None, pushed: false, uncommitted: vec![], commits: vec![] };
         assert!(check_line("Mac", "agora/r/mac", &none).contains("there is no branch `agora/r/mac`"));
-        let local = BranchFacts { head: Some("abc1234 Add it".into()), pushed: false, uncommitted: vec![" M a.rs".into()], commits: vec!["abc1234 Add it".into(), "def5678 Start".into()] };
+        let local =
+            BranchFacts { head: Some("abc1234 Add it".into()), pushed: false, uncommitted: vec![" M a.rs".into()], commits: vec!["abc1234 Add it".into(), "def5678 Start".into()] };
         let line = check_line("Mac", "agora/r/mac", &local);
         assert!(line.contains("is at abc1234 Add it and not pushed") && line.contains("; 1 changed file in that clone is not committed."));
         let note = handover_note("Mac", "agora/r/mac", &local);

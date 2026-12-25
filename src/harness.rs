@@ -89,11 +89,8 @@ fn check(name: &str, p: &Profile) -> Result<()> {
 /// default of harness.toml, else Claude Code as it is installed.
 pub fn resolve(name: Option<&str>) -> Result<(String, Profile)> {
     let file = load()?;
-    let wanted = name
-        .map(str::to_string)
-        .or_else(|| std::env::var("AGORA_HARNESS").ok().filter(|s| !s.is_empty()))
-        .or_else(|| file.default.clone())
-        .unwrap_or_else(|| BUILTIN.to_string());
+    let wanted =
+        name.map(str::to_string).or_else(|| std::env::var("AGORA_HARNESS").ok().filter(|s| !s.is_empty())).or_else(|| file.default.clone()).unwrap_or_else(|| BUILTIN.to_string());
     match file.profile.get(&wanted) {
         Some(p) => {
             check(&wanted, p)?;
@@ -289,8 +286,7 @@ pub struct AddOptions {
 const PERMISSION_MODES: [&str; 6] = ["auto", "default", "acceptEdits", "dontAsk", "plan", "bypassPermissions"];
 
 /// The variables that tell Claude Code which model to ask for.
-const MODEL_VARS: [&str; 5] =
-    ["ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_FABLE_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL"];
+const MODEL_VARS: [&str; 5] = ["ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_FABLE_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL"];
 
 fn is_local(url: &str) -> bool {
     let rest = url.split("://").nth(1).unwrap_or(url);
@@ -378,11 +374,12 @@ To let them work unchecked, add the profile again with --permission-mode bypassP
     if is_local(&url) {
         p.external = false;
     }
-    notes.push(
-        "Sessions of this profile start Claude Code bare: without CLAUDE.md files, memory, hooks and plugins, and with the tools Bash, Edit and Read only.".to_string(),
-    );
+    notes.push("Sessions of this profile start Claude Code bare: without CLAUDE.md files, memory, hooks and plugins, and with the tools Bash, Edit and Read only.".to_string());
     if p.external {
-        notes.push("Marked external: everything a session of this profile reads is sent to that service. A file `.agora/no-external` in a project keeps such sessions out of it.".to_string());
+        notes.push(
+            "Marked external: everything a session of this profile reads is sent to that service. A file `.agora/no-external` in a project keeps such sessions out of it."
+                .to_string(),
+        );
         notes.push("Flat-rate coding plans of most providers exclude automated use; a key billed by usage does not have that restriction.".to_string());
     }
     Ok((name, p, notes))

@@ -478,11 +478,8 @@ impl Acp {
         if self.running_total.is_none() && self.turn_in > 0 {
             self.running_total = Some(reported_in >= self.seen_in + self.turn_in / 2);
         }
-        let turn = if self.running_total == Some(true) {
-            (reported_in.saturating_sub(self.seen_in), reported_out.saturating_sub(self.seen_out))
-        } else {
-            (reported_in, reported_out)
-        };
+        let turn =
+            if self.running_total == Some(true) { (reported_in.saturating_sub(self.seen_in), reported_out.saturating_sub(self.seen_out)) } else { (reported_in, reported_out) };
         self.seen_in = reported_in;
         self.seen_out = reported_out;
         self.turn_in = turn.0;
@@ -620,7 +617,9 @@ impl Session {
             ("session/update", _) => self.acp_mut().update(&v["params"]["update"]),
             ("session/request_permission", Some(id)) => {
                 let result = self.acp_mut().permission(&v["params"]);
-                if result["outcome"]["optionId"].as_str().is_none_or(|o| !v["params"]["options"].as_array().is_some_and(|all| all.iter().any(|x| x["optionId"] == o && x["kind"].as_str().is_some_and(|k| k.starts_with("allow"))))) {
+                if result["outcome"]["optionId"].as_str().is_none_or(|o| {
+                    !v["params"]["options"].as_array().is_some_and(|all| all.iter().any(|x| x["optionId"] == o && x["kind"].as_str().is_some_and(|k| k.starts_with("allow"))))
+                }) {
                     self.acp_mut().refused = true;
                 }
                 self.write(&json!({"jsonrpc": "2.0", "id": id, "result": result})).await?;
@@ -771,7 +770,8 @@ pub async fn bench(harness: Option<&str>) -> Result<String> {
             out.push_str(&format!("  {:>9}  {label}\n", s.last_in));
         }
     } else {
-        let variants: &[(&str, &str)] = if profile.kind == "acp" { &[("full", "room session")] } else { &[("talk", "room session without tools"), ("full", "room session with tools")] };
+        let variants: &[(&str, &str)] =
+            if profile.kind == "acp" { &[("full", "room session")] } else { &[("talk", "room session without tools"), ("full", "room session with tools")] };
         for (rights, label) in variants {
             let mut s = Session::start(Some(&name), &dir, "bench", "nobody", rights, None, never())?;
             s.turn("Reply with only the word: one").await?;

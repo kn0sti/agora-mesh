@@ -356,9 +356,7 @@ fn main() -> Result<()> {
         Cmd::Peers => call("peers", &[]),
         Cmd::Review { with, base } => review(with, base),
         Cmd::Notify { command } => call("notify", &[("command", command)]),
-        Cmd::Remember { text, title, importance, network } => {
-            call("remember", &[("text", text), ("title", title), ("importance", importance), ("network", network)])
-        }
+        Cmd::Remember { text, title, importance, network } => call("remember", &[("text", text), ("title", title), ("importance", importance), ("network", network)]),
         Cmd::Memory { action } => match action.unwrap_or(MemoryCmd::List) {
             MemoryCmd::List => call("memory", &[("action", "list".into())]),
             MemoryCmd::Show { id } => call("memory", &[("action", "show".into()), ("id", id)]),
@@ -436,7 +434,8 @@ fn setup(name: &str) -> Result<()> {
     }
     let key: [u8; 32] = rand::random();
     let public = iroh::SecretKey::from_bytes(&key).public();
-    State { name: name.to_string(), secret_key: data_encoding::HEXLOWER.encode(&key), networks: vec![], projects: vec![], blocklist: vec![], obsidian: None, notify: None }.save()?;
+    State { name: name.to_string(), secret_key: data_encoding::HEXLOWER.encode(&key), networks: vec![], projects: vec![], blocklist: vec![], obsidian: None, notify: None }
+        .save()?;
     say!("Set up peer \"{name}\" with id {public}");
     say!("Data directory: {}", state::home().display());
     Ok(())

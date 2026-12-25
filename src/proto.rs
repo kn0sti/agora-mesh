@@ -208,11 +208,7 @@ impl Capacity {
         } else {
             String::new()
         };
-        if self.limited {
-            format!("at its usage limit{reset}")
-        } else {
-            format!("{:.0} % of its limit used{reset}", self.utilization * 100.0)
-        }
+        if self.limited { format!("at its usage limit{reset}") } else { format!("{:.0} % of its limit used{reset}", self.utilization * 100.0) }
     }
 }
 
@@ -284,9 +280,7 @@ pub fn valid_network_id(id: &str) -> bool {
 /// name such as `fable`, `claude-sonnet-5-5` or `opus[1m]`, and nothing else.
 pub fn valid_model(model: &str) -> bool {
     let mut chars = model.chars();
-    chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
-        && model.len() <= 64
-        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '[' | ']'))
+    chars.next().is_some_and(|c| c.is_ascii_alphanumeric()) && model.len() <= 64 && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '[' | ']'))
 }
 
 /// A peer's own name for itself, reduced to what is safe to show and to type.
@@ -301,13 +295,10 @@ pub fn proof(secret: &str, joiner_id: &str) -> String {
 }
 
 const WORDS: [&str; 64] = [
-    "amber", "anchor", "apple", "arrow", "badge", "bamboo", "beacon", "birch", "bridge", "cabin",
-    "candle", "canyon", "cedar", "cloud", "cobalt", "comet", "copper", "coral", "delta", "desert",
-    "ember", "falcon", "fern", "flint", "forest", "garnet", "glacier", "harbor", "hazel", "island",
-    "ivory", "jade", "kettle", "lagoon", "lantern", "maple", "marble", "meadow", "nickel", "oasis",
-    "olive", "onyx", "orchid", "pebble", "pine", "plum", "quartz", "raven", "reef", "river",
-    "saffron", "salmon", "silver", "spruce", "thistle", "timber", "tulip", "umber", "valley",
-    "velvet", "walnut", "willow", "winter", "zephyr",
+    "amber", "anchor", "apple", "arrow", "badge", "bamboo", "beacon", "birch", "bridge", "cabin", "candle", "canyon", "cedar", "cloud", "cobalt", "comet", "copper", "coral",
+    "delta", "desert", "ember", "falcon", "fern", "flint", "forest", "garnet", "glacier", "harbor", "hazel", "island", "ivory", "jade", "kettle", "lagoon", "lantern", "maple",
+    "marble", "meadow", "nickel", "oasis", "olive", "onyx", "orchid", "pebble", "pine", "plum", "quartz", "raven", "reef", "river", "saffron", "salmon", "silver", "spruce",
+    "thistle", "timber", "tulip", "umber", "valley", "velvet", "walnut", "willow", "winter", "zephyr",
 ];
 
 /// Four words both humans compare before approving. Same on both sides.

@@ -304,8 +304,7 @@ fn sync_memory(shared: &Arc<Shared>, peer: &str) {
         let _ = room.tx.try_send(RoomEvent::LinkUp(peer.to_string()));
     }
     let Some(tx) = shared.conns.lock().unwrap().get(peer).cloned() else { return };
-    let networks: Vec<String> =
-        shared.state.lock().unwrap().networks.iter().filter(|n| n.peers.iter().any(|m| m.id == peer)).map(|n| n.id.clone()).collect();
+    let networks: Vec<String> = shared.state.lock().unwrap().networks.iter().filter(|n| n.peers.iter().any(|m| m.id == peer)).map(|n| n.id.clone()).collect();
     // What the peer shows for us in `agora peers`, then every entry we share.
     let _ = tx.send(Msg::Busy { rooms: shared.rooms.lock().unwrap().len() as u32, harness: crate::harness::own_info() });
     if let Some(capacity) = shared.capacity_of(&shared.me) {
@@ -415,12 +414,8 @@ pub async fn run() -> Result<()> {
     let state = State::load()?.ok_or_else(|| anyhow!("not set up yet: run `agora setup --name <peer-name>` first"))?;
     let secret = secret_key_from_hex(&state.secret_key)?;
     *NOTIFY.lock().unwrap() = state.notify.clone();
-    let endpoint = Endpoint::builder(presets::N0)
-        .secret_key(secret.clone())
-        .alpns(vec![ALPN.to_vec()])
-        .bind()
-        .await
-        .map_err(|e| anyhow!("binding the network endpoint failed: {e}"))?;
+    let endpoint =
+        Endpoint::builder(presets::N0).secret_key(secret.clone()).alpns(vec![ALPN.to_vec()]).bind().await.map_err(|e| anyhow!("binding the network endpoint failed: {e}"))?;
 
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let token = data_encoding::HEXLOWER.encode(&rand::random::<[u8; 16]>());
@@ -764,7 +759,20 @@ fn apply(shared: &Arc<Shared>, peer: &str, network: &str, tx: &mpsc::UnboundedSe
         }
         Msg::RoomInvite { room_id, topic, turn_budget, participants, project, mode, catch_up, seq, lean, model, .. } => {
             if is_live_member(shared, peer, tx) {
-                let invite = Invite { room_id, topic, from: peer.to_string(), turn_budget, participants, rights: String::new(), project, mode, catch_up, seq, lean, model: model.filter(|m| proto::valid_model(m)) };
+                let invite = Invite {
+                    room_id,
+                    topic,
+                    from: peer.to_string(),
+                    turn_budget,
+                    participants,
+                    rights: String::new(),
+                    project,
+                    mode,
+                    catch_up,
+                    seq,
+                    lean,
+                    model: model.filter(|m| proto::valid_model(m)),
+                };
                 on_invite(shared, peer, invite);
             }
             Ok(true)
@@ -1045,7 +1053,10 @@ fn command(shared: &Arc<Shared>, req: &Request) -> Result<String> {
             state.networks.push(Network { id: t.network.clone(), secret: t.secret, status: NetStatus::Joining, opener: t.opener, peers: vec![], version: 0 });
             state.save()?;
             shared.redial.notify_one();
-            Ok(format!("{WARNING}\n\nJoin request for network {} sent. Compare these four words with the other screen\nbefore the request is approved there:\n\n  {words}", t.network))
+            Ok(format!(
+                "{WARNING}\n\nJoin request for network {} sent. Compare these four words with the other screen\nbefore the request is approved there:\n\n  {words}",
+                t.network
+            ))
         }
         "approve" => {
             let name = arg("name")?;
@@ -1245,10 +1256,15 @@ fn command(shared: &Arc<Shared>, req: &Request) -> Result<String> {
                 if state.projects.is_empty() {
                     return Ok("no projects registered".into());
                 }
-                return Ok(state.projects.iter().map(|p| match project::locate(std::path::Path::new(p)) {
-                    Some((url, _)) => format!("{p}  ({url})"),
-                    None => format!("{p}  (no longer a git repository with an origin)"),
-                }).collect::<Vec<_>>().join("\n"));
+                return Ok(state
+                    .projects
+                    .iter()
+                    .map(|p| match project::locate(std::path::Path::new(p)) {
+                        Some((url, _)) => format!("{p}  ({url})"),
+                        None => format!("{p}  (no longer a git repository with an origin)"),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"));
             }
             let path = arg("path")?;
             match action.as_str() {
@@ -1678,13 +1694,15 @@ fn status(shared: &Shared) -> String {
     let links = shared.links.lock().unwrap();
     // How a peer is reached: a direct path, or only through a relay.
     let path = |id: &str| {
-        links.get(id).map(|c| {
-            let paths = c.paths();
-            let direct = paths.iter().any(|p| p.is_ip());
-            let rtt = paths.iter().map(|p| p.rtt()).min();
-            format!(" ({}{})", if direct { "direct" } else { "relay" }, rtt.map(|r| format!(", {} ms", r.as_millis())).unwrap_or_default())
-        })
-        .unwrap_or_default()
+        links
+            .get(id)
+            .map(|c| {
+                let paths = c.paths();
+                let direct = paths.iter().any(|p| p.is_ip());
+                let rtt = paths.iter().map(|p| p.rtt()).min();
+                format!(" ({}{})", if direct { "direct" } else { "relay" }, rtt.map(|r| format!(", {} ms", r.as_millis())).unwrap_or_default())
+            })
+            .unwrap_or_default()
     };
     let capacity = shared.capacity.lock().unwrap();
     let cap = |id: &str| capacity.get(id).map(|c| format!("  {}", c.describe())).unwrap_or_default();
@@ -1694,11 +1712,7 @@ fn status(shared: &Shared) -> String {
     }
     for net in &state.networks {
         match net.status {
-            NetStatus::Joining => out.push_str(&format!(
-                "network {}  waiting for approval, words: {}\n",
-                net.id,
-                proto::words(&shared.me, &net.opener)
-            )),
+            NetStatus::Joining => out.push_str(&format!("network {}  waiting for approval, words: {}\n", net.id, proto::words(&shared.me, &net.opener))),
             NetStatus::Active => {
                 out.push_str(&format!("network {}  {} peer(s)\n", net.id, net.peers.len()));
                 for m in &net.peers {
