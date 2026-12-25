@@ -174,7 +174,7 @@ impl Shared {
 
     /// Queues a message for an approved, connected peer. False if it is offline.
     pub fn send_to(&self, peer: &str, msg: Msg) -> bool {
-        let msg = self.screen(msg);
+        let Some(msg) = self.screen(msg) else { return false };
         match self.conns.lock().unwrap().get(peer) {
             Some(tx) => tx.send(msg).is_ok(),
             None => false,
@@ -232,10 +232,15 @@ impl Shared {
     /// Replaces every text of an outgoing message that contains a term of this
     /// machine's block list. The same list that guards the shared memory; here
     /// it covers what sessions say and report, which nobody reads before it leaves.
-    fn screen(&self, mut msg: Msg) -> Msg {
+    /// An entry of the shared memory is signed as it is, so it stays here as a whole.
+    fn screen(&self, mut msg: Msg) -> Option<Msg> {
         let list = self.blocklist.lock().unwrap();
         if list.is_empty() {
-            return msg;
+            return Some(msg);
+        }
+        if let Msg::MemPut { entry } = &msg {
+            // Written before the term was listed, or by a peer. `agora block add` names them.
+            return memory::blocked_entry(&list, entry).is_none().then_some(msg);
         }
         let mut hit: Option<String> = None;
         let mut check = |text: &mut String| {
@@ -245,10 +250,15 @@ impl Shared {
             }
         };
         match &mut msg {
-            Msg::RoomInvite { topic, catch_up, .. } => {
+            Msg::RoomInvite { topic, catch_up, project, .. } => {
                 check(topic);
                 if let Some(c) = catch_up {
                     check(c);
+                }
+                // An address with a line in its place would match nothing; it is left out.
+                if let Some(mut p) = project.take() {
+                    check(&mut p);
+                    *project = Some(p).filter(|p| p != WITHHELD);
                 }
             }
             Msg::Say { text, .. } | Msg::Discuss { text, .. } => check(text),
@@ -269,7 +279,7 @@ impl Shared {
         if let Some(term) = hit {
             event("withheld", &format!("a message to a peer was withheld: it contained \"{term}\", which is on this machine's block list"));
         }
-        msg
+        Some(msg)
     }
 
     /// Fails if a text a human is about to send contains a blocked term.
@@ -278,6 +288,16 @@ impl Shared {
             Some(term) => bail!("not sent: the text contains \"{term}\", which is on this machine's block list (agora block list)"),
             None => Ok(()),
         }
+    }
+}
+
+impl Shared {
+    /// The same for the address of the project, which goes along with every invitation.
+    fn sendable_project(&self, project: &Option<(String, std::path::PathBuf)>) -> Result<()> {
+        let Some((url, _)) = project else { return Ok(()) };
+        self.sendable(url).map_err(|_| {
+            anyhow!("not sent: the address of this project, {url}, contains a term on this machine's block list (agora block list). `--project none` leaves the project out, and the peer then has no clone to look at.")
+        })
     }
 }
 
@@ -390,7 +410,9 @@ fn sync_memory(shared: &Arc<Shared>, peer: &str) {
     }
     for n in networks {
         for entry in memory::load(&n).into_values() {
-            let _ = tx.send(Msg::MemPut { entry });
+            if let Some(msg) = shared.screen(Msg::MemPut { entry }) {
+                let _ = tx.send(msg);
+            }
         }
     }
 }
@@ -410,11 +432,14 @@ fn pick_network(shared: &Shared, wanted: Option<&String>) -> Result<String> {
 }
 
 /// Writes an entry from this machine: block list, signature, storage, replication.
-/// `id` names an existing entry; without it the id comes from the title.
+/// `id` names an existing entry; without it the id comes from the title. A
+/// deletion says nothing about what it deletes, so the block list never stops it.
 fn remember(shared: &Shared, network: &str, id: Option<&str>, title: &str, body: &str, importance: &str, deleted: bool) -> Result<MemEntry> {
+    let (title, body) = if deleted { ("forgotten", "") } else { (title, body) };
     let (name, blocked, mirror) = {
         let state = shared.state.lock().unwrap();
-        (state.name.clone(), memory::blocked(&state.blocklist, &format!("{title}\n{body}")).map(str::to_string), state.obsidian.clone())
+        let all = format!("{title}\n{body}\n{}", id.filter(|_| !deleted).unwrap_or_default().replace('-', " "));
+        (state.name.clone(), memory::blocked(&state.blocklist, &all).map(str::to_string), state.obsidian.clone())
     };
     if let Some(term) = blocked {
         bail!("not saved: the text contains \"{term}\", which is on this machine's block list");
@@ -1327,7 +1352,7 @@ fn command(shared: &Arc<Shared>, req: &Request) -> Result<String> {
             match action.as_str() {
                 "show" => Ok(format!("{} ({}, by {})\n\n{}", e.shown_title(), e.importance, name_in(&author_names(shared, &e.network), &e.author), e.shown_body())),
                 "forget" => {
-                    remember(shared, &e.network, Some(&e.id), &e.title, "", &e.importance, true)?;
+                    remember(shared, &e.network, Some(&e.id), "", "", &e.importance, true)?;
                     Ok(format!("Forgot {id} on all peers."))
                 }
                 other => bail!("unknown memory action: {other}"),
@@ -1348,7 +1373,22 @@ fn command(shared: &Arc<Shared>, req: &Request) -> Result<String> {
                         state.save()?;
                     }
                     *shared.blocklist.lock().unwrap() = state.blocklist.clone();
-                    Ok(format!("\"{term}\" will never be written to the shared memory or sent to a peer from this machine."))
+                    let mut text = format!("\"{term}\" will never be written to the shared memory or sent to a peer from this machine.");
+                    let list = [term];
+                    let found: Vec<String> = state
+                        .networks
+                        .iter()
+                        .flat_map(|n| memory::load(&n.id).into_values())
+                        .filter(|e| !e.deleted && memory::blocked_entry(&list, e).is_some())
+                        .map(|e| e.id)
+                        .collect();
+                    if !found.is_empty() {
+                        text.push_str(&format!(
+                            "\nThe shared memory has entries with it already: {}. They no longer leave this machine, but peers that have them keep them. `agora forget <id>` removes an entry on all peers.",
+                            found.join(", ")
+                        ));
+                    }
+                    Ok(text)
                 }
                 "remove" => {
                     let term = arg("term")?;
@@ -1513,6 +1553,7 @@ async fn waiting_command(shared: &Arc<Shared>, req: &Request) -> Result<String> 
                 }
             };
             let project = project_of(shared, req)?;
+            shared.sendable_project(&project)?;
             let id = data_encoding::HEXLOWER.encode(&rand::random::<[u8; 4]>());
             let (tx, rx) = mpsc::channel(1024);
             let role = if mode == "task" { "delegated" } else { "asking" };
@@ -1699,6 +1740,7 @@ async fn discuss(shared: &Arc<Shared>, req: &Request) -> Result<String> {
         bail!("already in {MAX_ROOMS} rooms");
     }
     let project = project_of(shared, req)?;
+    shared.sendable_project(&project)?;
     {
         // Checked now, so that a wrong profile fails before anyone is invited.
         let (name, profile) = crate::harness::resolve(harness.as_deref())?;
@@ -2040,6 +2082,36 @@ mod peer_tests {
         assert!(!apply(&shared, &id(3), NET, &laptop, members(&[(3, "Laptop")], 7)).unwrap());
         assert!(member(&shared, &id(2)).is_some() && member(&shared, &id(3)).is_none());
         assert!(lists(&mut to_mac).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_blocked_term_leaves_in_no_message() {
+        let _home = Home::new();
+        let shared = daemon("full").await;
+        let entries = |rx: &mut mpsc::UnboundedReceiver<Msg>| -> Vec<(String, String, bool)> {
+            std::iter::from_fn(|| rx.try_recv().ok()).filter_map(|m| if let Msg::MemPut { entry } = m { Some((entry.id, entry.title, entry.deleted)) } else { None }).collect()
+        };
+        for title in ["Zorvex Rohrbau", "Deploy"] {
+            command(&shared, &request("remember", &[("text", "Text"), ("title", title)])).unwrap();
+        }
+        let text = command(&shared, &request("block", &[("action", "add"), ("term", "zorvex")])).unwrap();
+        assert!(text.contains("entries with it already: zorvex-rohrbau."), "{text}");
+        // An entry from before the term was listed is not sent to a peer that comes online, ...
+        let (_, mut to_mac) = shared.link(&id(2));
+        sync_memory(&shared, &id(2));
+        assert_eq!(entries(&mut to_mac), [("deploy".to_string(), "Deploy".to_string(), false)]);
+        // ... and can still be removed everywhere, without the term in the message.
+        command(&shared, &request("memory", &[("action", "forget"), ("id", "zorvex-rohrbau")])).unwrap();
+        assert_eq!(entries(&mut to_mac), [("zorvex-rohrbau".to_string(), "forgotten".to_string(), true)]);
+        assert!(memory::load(NET)["zorvex-rohrbau"].deleted);
+        // The address of a project counts too.
+        let address = Some(("example.org/zorvex/shop".to_string(), std::path::PathBuf::new()));
+        assert!(shared.sendable_project(&address).unwrap_err().to_string().contains("--project none"));
+        let Msg::RoomInvite { topic, turn_budget, token_budget, participants, mode, .. } = invitation("aa11", "", "Plan it") else { unreachable!() };
+        let project = address.map(|(url, _)| url);
+        let invite = Msg::RoomInvite { room_id: "aa11".into(), topic, turn_budget, token_budget, project, participants, mode, catch_up: None, seq: 0, lean: false, model: None };
+        shared.send_to(&id(2), invite);
+        assert!(matches!(to_mac.try_recv(), Ok(Msg::RoomInvite { project: None, topic, .. }) if topic == "Plan it"));
     }
 
     #[cfg(unix)]

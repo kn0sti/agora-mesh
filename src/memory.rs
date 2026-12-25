@@ -314,10 +314,32 @@ pub fn mirror_dir(mirror: &str, network: &str) -> PathBuf {
     Path::new(mirror).join("agora").join(network)
 }
 
-/// True if `text` contains a term this machine never shares.
+/// The text as terms are looked for in it: lower case, without characters
+/// nobody sees, and any space between two words the same, a line break too.
+fn plain(text: &str) -> String {
+    let mut out = String::new();
+    for c in text::clean(text).to_lowercase().chars() {
+        if !c.is_whitespace() {
+            out.push(c);
+        } else if !out.ends_with(' ') {
+            out.push(' ');
+        }
+    }
+    out
+}
+
+/// The first term of the list that `text` contains, if any: this machine never sends it.
 pub fn blocked<'a>(blocklist: &'a [String], text: &str) -> Option<&'a str> {
-    let t = text.to_lowercase();
-    blocklist.iter().map(String::as_str).find(|term| !term.trim().is_empty() && t.contains(&term.to_lowercase()))
+    // The space at both ends lets a term with a space in front of it match a first word.
+    let t = plain(&format!(" {text} "));
+    blocklist.iter().map(String::as_str).find(|term| !term.trim().is_empty() && t.contains(&plain(term)))
+}
+
+/// The same for an entry of the shared memory. A deleted one has no text any
+/// more; its id has to go out, or the peers would keep what they have.
+pub fn blocked_entry<'a>(blocklist: &'a [String], entry: &MemEntry) -> Option<&'a str> {
+    let id = if entry.deleted { String::new() } else { entry.id.replace('-', " ") };
+    blocked(blocklist, &format!("{}\n{}\n{id}", entry.title, entry.body))
 }
 
 #[cfg(test)]
@@ -429,5 +451,17 @@ mod tests {
         let list = vec!["Zorvex".to_string(), " ".to_string()];
         assert_eq!(blocked(&list, "Angebot für ZORVEX GmbH"), Some("Zorvex"));
         assert_eq!(blocked(&list, "nothing here"), None);
+        // Of several words, also over the end of a line.
+        let list = vec!["Zorvex Rohrbau".to_string(), " ag ".to_string()];
+        for text in ["zorvex\nrohrbau", "Zorvex \t Rohrbau", "Zorvex\r\n  Rohrbau", "Zor\u{200b}vex Rohrbau"] {
+            assert_eq!(blocked(&list, text), Some("Zorvex Rohrbau"), "{text:?}");
+        }
+        // A term with a space around it is a word of its own.
+        assert_eq!((blocked(&list, "Ag"), blocked(&list, "agora")), (Some(" ag "), None));
+        let mut e = entry(1);
+        e.id = "zorvex-rohrbau".into();
+        assert!(blocked_entry(&list, &e).is_some());
+        e.deleted = true;
+        assert!(blocked_entry(&list, &e).is_none());
     }
 }
