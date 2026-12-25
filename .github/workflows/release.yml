@@ -2,8 +2,9 @@ name: release
 on:
   push:
     tags: ['v*']
+# Tests and builds run other people's actions and build scripts; only publishing may write.
 permissions:
-  contents: write
+  contents: read
 jobs:
   verify-versions:
     runs-on: ubuntu-22.04
@@ -55,6 +56,8 @@ jobs:
           if-no-files-found: error
   publish:
     needs: build
+    permissions:
+      contents: write
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/download-artifact@v4
