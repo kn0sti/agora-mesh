@@ -28,14 +28,31 @@ pub struct Network {
     /// back a member that was revoked meanwhile.
     #[serde(default)]
     pub version: u64,
+    /// The highest count of a list that was not taken over as it was. The next
+    /// change made here counts on from it.
+    #[serde(default)]
+    pub seen: u64,
 }
 
+/// What this machine remembers of a peer that is no longer a member.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Former {
+    pub network: String,
+    /// With the settings it had here, which hold again if it comes back.
+    pub peer: Member,
+    /// Revoked on this machine: no member list brings it back.
+    pub revoked: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct State {
     pub name: String,
     pub secret_key: String,
     #[serde(default)]
     pub networks: Vec<Network>,
+    /// Peers that were members, see members.rs.
+    #[serde(default)]
+    pub former: Vec<Former>,
     /// Local clones a room session may be started in, see project.rs.
     #[serde(default)]
     pub projects: Vec<String>,

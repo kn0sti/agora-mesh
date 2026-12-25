@@ -64,5 +64,5 @@ pub fn member(n: u8, name: &str, rights: &str) -> Member {
 }
 
 pub fn network(peers: Vec<Member>) -> Network {
-    Network { id: "0a1b2c".into(), secret: "5ec2e7".into(), status: NetStatus::Active, opener: id(1), peers, version: 5 }
+    Network { id: "0a1b2c".into(), secret: "5ec2e7".into(), status: NetStatus::Active, opener: id(1), peers, version: 5, seen: 0 }
 }

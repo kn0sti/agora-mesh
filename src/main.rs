@@ -3,6 +3,7 @@
 mod daemon;
 mod demo;
 mod harness;
+mod members;
 mod memory;
 mod project;
 mod proto;
@@ -436,8 +437,7 @@ fn setup(name: &str) -> Result<()> {
     }
     let key: [u8; 32] = rand::random();
     let public = iroh::SecretKey::from_bytes(&key).public();
-    State { name: name.to_string(), secret_key: data_encoding::HEXLOWER.encode(&key), networks: vec![], projects: vec![], blocklist: vec![], obsidian: None, notify: None }
-        .save()?;
+    State { name: name.to_string(), secret_key: data_encoding::HEXLOWER.encode(&key), ..State::default() }.save()?;
     say!("Set up peer \"{name}\" with id {public}");
     say!("Data directory: {}", state::home().display());
     Ok(())

@@ -12,6 +12,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, mpsc, watch};
 
+use crate::members;
 use crate::memory::{self, MemEntry};
 use crate::project;
 use crate::proto::{self, ALPN, Capacity, Member, Msg, Ticket};
@@ -434,7 +435,8 @@ pub fn secret_key_from_hex(hex: &str) -> Result<SecretKey> {
 }
 
 pub async fn run() -> Result<()> {
-    let state = State::load()?.ok_or_else(|| anyhow!("not set up yet: run `agora setup --name <peer-name>` first"))?;
+    let mut state = State::load()?.ok_or_else(|| anyhow!("not set up yet: run `agora setup --name <peer-name>` first"))?;
+    state.settle_names();
     let secret = secret_key_from_hex(&state.secret_key)?;
     *NOTIFY.lock().unwrap() = state.notify.clone();
     let endpoint =
@@ -514,7 +516,10 @@ async fn handle_incoming(shared: Arc<Shared>, incoming: iroh::endpoint::Incoming
             None => Decision::Reject("unknown network"),
             Some(net) if net.status != NetStatus::Active => Decision::Reject("this peer is not a member yet"),
             Some(net) if proto::proof(&net.secret, &peer) != proof => Decision::Reject("wrong network secret"),
-            Some(net) if net.peers.iter().any(|m| m.id == peer) => Decision::Member(all_members(&shared.me, &state.name, net), net.version),
+            Some(net) if net.peers.iter().any(|m| m.id == peer) => match members::list(&state, &shared.me, &network) {
+                Some((members, version)) => Decision::Member(members, version),
+                None => Decision::Reject("unknown network"),
+            },
             Some(_) => Decision::Pending,
         }
     };
@@ -537,16 +542,13 @@ async fn handle_incoming(shared: Arc<Shared>, incoming: iroh::endpoint::Incoming
         }
         Decision::Pending => {
             // The name is the peer's own claim: keep only what is safe to show and to type.
-            let mut nick = proto::clean_name(&peer_name);
+            let nick;
             let asked_before = {
                 let state = shared.state.lock().unwrap();
                 let mut pending = shared.pending.lock().unwrap();
                 let asked_before = pending.values().any(|p| p.id == peer);
                 pending.retain(|_, p| p.id != peer);
-                let taken = pending.contains_key(&nick) || state.networks.iter().any(|n| n.peers.iter().any(|m| m.name == nick));
-                if taken {
-                    nick = format!("{nick}-{}", &peer[..6.min(peer.len())]);
-                }
+                nick = members::unique_name(&state.free_name(&peer_name, &peer), &peer, |name| pending.keys().any(|k| k.eq_ignore_ascii_case(name)));
                 pending.insert(nick.clone(), PendingJoin { id: peer.clone(), network: network.clone(), tx: tx.clone(), conn: conn.clone() });
                 asked_before
             };
@@ -676,7 +678,12 @@ async fn run_link(
                 }
                 out = rx.recv() => {
                     let Some(out) = out else { return Ok(()) };
-                    let last = matches!(out, Msg::Reject { .. });
+                    // Nothing follows a refusal, or a member list the peer is no longer on.
+                    let last = match &out {
+                        Msg::Reject { .. } => true,
+                        Msg::Members { members, .. } => !members.iter().any(|m| m.id == peer),
+                        _ => false,
+                    };
                     proto::write_msg(&mut send, &out).await?;
                     if last {
                         let _ = send.finish();
@@ -703,13 +710,11 @@ fn apply(shared: &Arc<Shared>, peer: &str, network: &str, tx: &mpsc::UnboundedSe
         Msg::Heartbeat | Msg::Pending | Msg::Hello { .. } => Ok(true),
         Msg::Approve { members, version, .. } => {
             // Only the peer we asked may admit us, and only into the network we asked for.
-            let ours = set_members(shared, peer, network, members, version, true)?;
+            if !take_members(shared, peer, network, members, version, true, tx)? {
+                return Ok(false);
+            }
             shared.conns.lock().unwrap().insert(peer.to_string(), tx.clone());
             shared.redial.notify_one();
-            // Our list is newer than the one of the peer that took the link: give it ours.
-            if let Some(newer) = ours {
-                let _ = tx.send(newer);
-            }
             sync_memory(shared, peer);
             Ok(true)
         }
@@ -718,22 +723,9 @@ fn apply(shared: &Arc<Shared>, peer: &str, network: &str, tx: &mpsc::UnboundedSe
             if n != network || !is_live_member(shared, peer, tx) || !member_of(shared, network, peer) {
                 return Ok(true);
             }
-            if members.iter().any(|m| m.id == shared.me) {
-                if let Some(newer) = set_members(shared, peer, network, members, version, false)? {
-                    let _ = tx.send(newer);
-                }
-                shared.redial.notify_one();
-                return Ok(true);
-            }
-            // A newer list without us: we were revoked.
-            let mut state = shared.state.lock().unwrap();
-            if !state.network(network).is_some_and(|x| version > x.version) {
-                return Ok(true);
-            }
-            state.networks.retain(|x| x.id != network);
-            state.save()?;
-            eprintln!("removed from network {network} by {}", short(peer));
-            Ok(false)
+            let stays = take_members(shared, peer, network, members, version, false, tx)?;
+            shared.redial.notify_one();
+            Ok(stays)
         }
         Msg::MemPut { entry } => {
             if is_live_member(shared, peer, tx)
@@ -908,62 +900,107 @@ fn member_of(shared: &Shared, network: &str, peer: &str) -> bool {
     shared.state.lock().unwrap().network(network).is_some_and(|n| n.peers.iter().any(|m| m.id == peer))
 }
 
-/// Takes over the member list a peer sent if it is newer than ours.
-/// `admit` is true for PEER_APPROVE, which may turn a joining network active.
-/// Returns our own list as a message if ours is the newer one.
-fn set_members(shared: &Shared, from: &str, network: &str, members: Vec<Member>, version: u64, admit: bool) -> Result<Option<Msg>> {
-    let mut state = shared.state.lock().unwrap();
-    let me = shared.me.clone();
-    let my_name = state.name.clone();
-    let Some(net) = state.network_mut(network) else { return Ok(None) };
-    let trusted = match net.status {
-        NetStatus::Joining => admit && net.opener == from,
-        NetStatus::Active => net.peers.iter().any(|m| m.id == from),
+/// Applies a member list a peer sent (see members.rs) and tells whoever has to
+/// know. `admit` is true for PEER_APPROVE, which may turn a joining network
+/// active. Returns false if the peer is no member any more, or this machine is not.
+fn take_members(shared: &Shared, from: &str, network: &str, list: Vec<Member>, version: u64, admit: bool, tx: &mpsc::UnboundedSender<Msg>) -> Result<bool> {
+    let (change, sender, ours) = {
+        let mut state = shared.state.lock().unwrap();
+        let known = |state: &State| state.network(network).and_then(|n| n.peers.iter().find(|m| m.id == from)).map(|m| m.name.clone());
+        let count = |state: &State| state.network(network).map(|n| (n.version, n.seen));
+        let (before, counted) = (known(&state), count(&state));
+        let change = match members::receive(&mut state, &shared.me, from, network, list, version, admit) {
+            Ok(change) => change,
+            // The list is not used; the link to a member stays.
+            Err(e) if before.is_some() => {
+                eprintln!("network {network}: from {}: {e}", short(from));
+                return Ok(true);
+            }
+            Err(e) => return Err(e),
+        };
+        if change != members::Change::default() || count(&state) != counted {
+            state.save()?;
+        }
+        let sender = known(&state).or(before).unwrap_or_else(|| short(from).to_string());
+        (change, sender, members_msg(&state, &shared.me, network))
     };
-    if !trusted || !members.iter().any(|m| m.id == from) {
-        bail!("ignoring member list from {} (not entitled)", short(from));
-    }
-    // A peer that was away may hold an older list. Ours stays, and it gets ours.
-    if net.status == NetStatus::Active && version <= net.version {
-        let ours = (version < net.version).then(|| Msg::Members { network: network.into(), members: all_members(&me, &my_name, net), version: net.version });
-        return Ok(ours);
-    }
-    // Level and rights are local policy: keep what this machine decided for peers
-    // it already knows, and start new ones at the defaults.
-    let known: HashMap<String, (u8, String, bool)> = net.peers.iter().map(|m| (m.id.clone(), (m.level, m.rights.clone(), m.ask))).collect();
-    let before: Vec<String> = net.peers.iter().map(|m| m.id.clone()).collect();
-    net.peers = members
-        .into_iter()
-        .filter(|m| m.id != me)
-        .map(|mut m| {
-            let (level, rights, ask) = known.get(&m.id).cloned().unwrap_or((1, "full".into(), false));
-            m.name = proto::clean_name(&m.name);
-            m.level = level;
-            m.rights = rights;
-            m.ask = ask;
-            m
-        })
-        .collect();
-    net.status = NetStatus::Active;
-    net.version = version;
-    let gone: Vec<String> = before.into_iter().filter(|id| !net.peers.iter().any(|m| m.id == *id)).collect();
-    let list = Msg::Members { network: network.into(), members: all_members(&me, &my_name, net), version };
-    state.save()?;
-    drop(state);
-    // Peers that are no longer members: tell them, and end their links.
-    let mut conns = shared.conns.lock().unwrap();
-    for id in gone {
-        if let Some(tx) = conns.remove(&id) {
-            let _ = tx.send(list.clone());
+    let names = |list: &[String]| {
+        let shown = list.iter().take(5).map(|n| format!("\"{n}\"")).collect::<Vec<_>>().join(", ");
+        if list.len() > 5 { format!("{shown} and {} more", list.len() - 5) } else { shown }
+    };
+    let of = |list: &[Member]| names(&list.iter().map(|m| m.name.clone()).collect::<Vec<_>>());
+    let mut news = Vec::new();
+    if change.left {
+        news.push(format!("\"{sender}\" took this machine out of the network"));
+    } else {
+        if !change.added.is_empty() {
+            let rights = change.added.iter().map(|m| m.rights.as_str()).collect::<HashSet<_>>().into_iter().collect::<Vec<_>>().join(" or ");
+            news.push(format!("the list of \"{sender}\" added {}, with rights {rights} on this machine (agora trust <name> changes them)", of(&change.added)));
+        }
+        if !change.removed.is_empty() {
+            news.push(format!("the list of \"{sender}\" removed {}", of(&change.removed)));
+        }
+        if !change.kept_out.is_empty() {
+            news.push(format!(
+                "{} stays out although \"{sender}\" has it as a member: it was revoked on this machine (agora approve <name> lets it in again)",
+                names(&change.kept_out)
+            ));
         }
     }
-    Ok(None)
+    if !change.kept.is_empty() {
+        // Comes with every list of that peer, so it goes to the log only.
+        eprintln!("network {network}: {} stays a member here although \"{sender}\", which has limited rights here, no longer lists it", names(&change.kept));
+    }
+    for line in &news {
+        eprintln!("network {network}: {line}");
+        event("members", &format!("network {network}: {line}"));
+    }
+    for m in &change.removed {
+        peer_left(shared, &m.id, ours.clone());
+    }
+    match ours {
+        Some(ours) if change.publish => {
+            // Also to the sender, whose link may not be in the list of links yet.
+            if !is_live_member(shared, from, tx) {
+                let _ = tx.send(ours);
+            }
+            broadcast_members(shared, network);
+        }
+        Some(ours) if change.reply => {
+            let _ = tx.send(ours);
+        }
+        _ => {}
+    }
+    Ok(member_of(shared, network, from))
 }
 
-fn all_members(me: &str, my_name: &str, net: &Network) -> Vec<Member> {
-    let mut v = vec![Member { name: my_name.to_string(), id: me.to_string(), level: 1, rights: "full".into(), ask: false }];
-    v.extend(net.peers.iter().cloned());
-    v
+/// A peer is no longer a member of a network. Unless it is one of another
+/// network, its link, its invitations and the rooms it opened here end now.
+/// `list` is the member list that tells it.
+fn peer_left(shared: &Shared, id: &str, list: Option<Msg>) {
+    let tx = if member(shared, id).is_none() { shared.conns.lock().unwrap().remove(id) } else { shared.conns.lock().unwrap().get(id).cloned() };
+    if let (Some(tx), Some(list)) = (tx, list) {
+        let _ = tx.send(list);
+    }
+    if member(shared, id).is_some() {
+        return;
+    }
+    shared.invites.lock().unwrap().retain(|_, i| i.from != id);
+    for (room_id, room) in shared.rooms.lock().unwrap().iter() {
+        if room.from.as_deref() == Some(id) {
+            let _ = room.cancel.send(true);
+            let _ = room.tx.try_send(RoomEvent::Panic);
+        } else {
+            // Rooms opened here go on without it.
+            let left = Msg::RoomDecline { room_id: room_id.clone(), reason: "it is no longer a member of the network".into() };
+            let _ = room.tx.try_send(RoomEvent::Remote(id.to_string(), left));
+        }
+    }
+}
+
+/// This machine's member list of a network as a message.
+fn members_msg(state: &State, me: &str, network: &str) -> Option<Msg> {
+    members::list(state, me, network).map(|(members, version)| Msg::Members { network: network.into(), members, version })
 }
 
 fn short(id: &str) -> &str {
@@ -973,8 +1010,7 @@ fn short(id: &str) -> &str {
 /// Sends the current member list of a network to every connected member.
 fn broadcast_members(shared: &Shared, network: &str) {
     let state = shared.state.lock().unwrap();
-    let Some(net) = state.network(network) else { return };
-    let msg = Msg::Members { network: network.into(), members: all_members(&shared.me, &state.name, net), version: net.version };
+    let (Some(net), Some(msg)) = (state.network(network), members_msg(&state, &shared.me, network)) else { return };
     let conns = shared.conns.lock().unwrap();
     for m in &net.peers {
         if let Some(tx) = conns.get(&m.id) {
@@ -1030,6 +1066,7 @@ fn command(shared: &Arc<Shared>, req: &Request) -> Result<String> {
                 opener: shared.me.clone(),
                 peers: vec![],
                 version: 0,
+                seen: 0,
             };
             let ticket = Ticket { network: net.id.clone(), secret: net.secret.clone(), opener: shared.me.clone() }.encode();
             let id = net.id.clone();
@@ -1053,7 +1090,8 @@ fn command(shared: &Arc<Shared>, req: &Request) -> Result<String> {
                 bail!("already a member of, or joining, network {}", t.network);
             }
             let words = proto::words(&shared.me, &t.opener);
-            state.networks.push(Network { id: t.network.clone(), secret: t.secret, status: NetStatus::Joining, opener: t.opener, peers: vec![], version: 0 });
+            state.networks.push(Network { id: t.network.clone(), secret: t.secret, status: NetStatus::Joining, opener: t.opener, peers: vec![], version: 0, seen: 0 });
+            members::joining(&mut state, &t.network);
             state.save()?;
             shared.redial.notify_one();
             Ok(format!(
@@ -1068,17 +1106,15 @@ fn command(shared: &Arc<Shared>, req: &Request) -> Result<String> {
             if !(1..=3).contains(&level) || !["full", "read", "talk"].contains(&rights.as_str()) {
                 bail!("level must be 1, 2 or 3 and rights one of full, read, talk");
             }
-            let p = shared.pending.lock().unwrap().remove(&name).ok_or_else(|| anyhow!("no join request from \"{name}\" (see `agora status`)"))?;
+            let Some(p) = shared.pending.lock().unwrap().remove(&name) else {
+                return approve_again(shared, &name, level, &rights);
+            };
             let (members, version, my_name) = {
                 let mut state = shared.state.lock().unwrap();
-                let my_name = state.name.clone();
-                let net = state.network_mut(&p.network).ok_or_else(|| anyhow!("network is gone"))?;
-                net.peers.retain(|m| m.id != p.id);
-                net.peers.push(Member { name: name.clone(), id: p.id.clone(), level, rights: rights.clone(), ask: false });
-                net.version += 1;
-                let out = (all_members(&shared.me, &my_name, net), net.version, my_name);
+                members::approve(&mut state, &p.network, Member { name: name.clone(), id: p.id.clone(), level, rights: rights.clone(), ask: false })?;
                 state.save()?;
-                out
+                let (members, version) = members::list(&state, &shared.me, &p.network).ok_or_else(|| anyhow!("network is gone"))?;
+                (members, version, state.name.clone())
             };
             shared.conns.lock().unwrap().insert(p.id.clone(), p.tx.clone());
             shared.links.lock().unwrap().insert(p.id.clone(), p.conn.clone());
@@ -1095,31 +1131,17 @@ fn command(shared: &Arc<Shared>, req: &Request) -> Result<String> {
         }
         "revoke" => {
             let name = arg("name")?;
-            let (network, id, rest, version) = {
+            let (id, lists) = {
                 let mut state = shared.state.lock().unwrap();
-                let my_name = state.name.clone();
-                let net = state.networks.iter_mut().find(|n| n.peers.iter().any(|m| m.name == name)).ok_or_else(|| anyhow!("no peer named \"{name}\""))?;
-                let id = net.peers.iter().find(|m| m.name == name).unwrap().id.clone();
-                net.peers.retain(|m| m.id != id);
-                net.version += 1;
-                let out = (net.id.clone(), id, all_members(&shared.me, &my_name, net), net.version);
+                let id = state.networks.iter().flat_map(|n| n.peers.iter()).find(|m| m.name == name).map(|m| m.id.clone()).ok_or_else(|| anyhow!("no peer named \"{name}\""))?;
+                let networks = members::revoke(&mut state, &id)?;
                 state.save()?;
-                out
+                (id, networks.into_iter().map(|n| (members_msg(&state, &shared.me, &n), n)).collect::<Vec<_>>())
             };
-            // Tell the revoked peer (its list no longer contains it), then drop the link.
-            if let Some(tx) = shared.conns.lock().unwrap().remove(&id) {
-                let _ = tx.send(Msg::Members { network: network.clone(), members: rest, version });
-            }
-            broadcast_members(shared, &network);
-            // Rooms that peer opened stop here at once; rooms opened here go on without it.
-            for (room_id, room) in shared.rooms.lock().unwrap().iter() {
-                if room.from.as_deref() == Some(id.as_str()) {
-                    let _ = room.cancel.send(true);
-                    let _ = room.tx.try_send(RoomEvent::Panic);
-                } else {
-                    let left = Msg::RoomDecline { room_id: room_id.clone(), reason: "it was revoked".into() };
-                    let _ = room.tx.try_send(RoomEvent::Remote(id.clone(), left));
-                }
+            // Tell the revoked peer (its list no longer contains it); that ends the link.
+            for (list, network) in lists {
+                peer_left(shared, &id, list);
+                broadcast_members(shared, &network);
             }
             Ok(format!("Revoked \"{name}\". It has to be approved again to rejoin."))
         }
@@ -1141,18 +1163,24 @@ fn command(shared: &Arc<Shared>, req: &Request) -> Result<String> {
                 Some(_) => bail!("work must be ask or auto"),
             };
             let mut state = shared.state.lock().unwrap();
-            let m = state.networks.iter_mut().flat_map(|n| n.peers.iter_mut()).find(|m| m.name == name).ok_or_else(|| anyhow!("no peer named \"{name}\""))?;
-            if let Some(level) = level {
-                m.level = level;
+            let mut text = String::new();
+            // The same peer can be a member of several networks.
+            for m in state.networks.iter_mut().flat_map(|n| n.peers.iter_mut()).filter(|m| m.name == name) {
+                if let Some(level) = level {
+                    m.level = level;
+                }
+                if let Some(rights) = &rights {
+                    m.rights = rights.clone();
+                }
+                if let Some(ask) = ask {
+                    m.ask = ask;
+                }
+                let work = if m.ask { " A package from a room it opened waits for `agora go` here." } else { "" };
+                text = format!("\"{name}\" has level {} and rights {} on this machine.{work}", m.level, m.rights);
             }
-            if let Some(rights) = rights {
-                m.rights = rights;
+            if text.is_empty() {
+                bail!("no peer named \"{name}\"");
             }
-            if let Some(ask) = ask {
-                m.ask = ask;
-            }
-            let work = if m.ask { " A package from a room it opened waits for `agora go` here." } else { "" };
-            let text = format!("\"{name}\" has level {} and rights {} on this machine.{work}", m.level, m.rights);
             state.save()?;
             Ok(text)
         }
@@ -1326,6 +1354,29 @@ fn command(shared: &Arc<Shared>, req: &Request) -> Result<String> {
         }
         other => bail!("unknown command: {other}"),
     }
+}
+
+/// Approves a peer that was revoked on this machine and has not asked here: it
+/// may have joined again through another member, whose list then has it.
+fn approve_again(shared: &Arc<Shared>, name: &str, level: u8, rights: &str) -> Result<String> {
+    let networks = {
+        let mut state = shared.state.lock().unwrap();
+        let known = state.former.iter().filter(|f| f.revoked && f.peer.name == name && state.network(&f.network).is_some_and(|n| n.status == NetStatus::Active));
+        let known: Vec<(String, String)> = known.map(|f| (f.network.clone(), f.peer.id.clone())).collect();
+        if known.is_empty() {
+            bail!("no join request from \"{name}\" (see `agora status`)");
+        }
+        for (network, id) in &known {
+            members::approve(&mut state, network, Member { name: name.to_string(), id: id.clone(), level, rights: rights.to_string(), ask: false })?;
+        }
+        state.save()?;
+        known.into_iter().map(|(n, _)| n).collect::<Vec<_>>()
+    };
+    for network in networks {
+        broadcast_members(shared, &network);
+    }
+    shared.redial.notify_one();
+    Ok(format!("\"{name}\" is a member again (level {level}, rights {rights}); it was revoked on this machine. If it is no longer in the network, it has to ask to join first."))
 }
 
 /// Commands that wait for something to happen in a room.
@@ -1747,7 +1798,7 @@ impl Shared {
     pub async fn for_test(name: &str, secret: [u8; 32], networks: Vec<Network>) -> Arc<Shared> {
         let secret = SecretKey::from_bytes(&secret);
         let endpoint = Endpoint::builder(presets::Minimal).secret_key(secret.clone()).bind().await.unwrap();
-        let state = State { name: name.into(), secret_key: String::new(), networks, projects: vec![], blocklist: vec![], obsidian: None, notify: None };
+        let state = State { name: name.into(), networks, ..State::default() };
         Arc::new(Shared::new(endpoint, state, secret))
     }
 
@@ -1755,6 +1806,117 @@ impl Shared {
         let (tx, rx) = mpsc::unbounded_channel();
         self.conns.lock().unwrap().insert(peer.to_string(), tx.clone());
         (tx, rx)
+    }
+}
+
+#[cfg(test)]
+mod peer_tests {
+    use super::*;
+    use crate::testing::{self, Home, id, key, network};
+
+    const NET: &str = "0a1b2c";
+
+    /// This machine is peer 1, "Heimserver"; peer 2 is "Mac" with full rights and peer 3 is "Laptop".
+    async fn daemon(laptop_rights: &str) -> Arc<Shared> {
+        Shared::for_test("Heimserver", key(1), vec![network(vec![testing::member(2, "Mac", "full"), testing::member(3, "Laptop", laptop_rights)])]).await
+    }
+
+    fn request(cmd: &str, args: &[(&str, &str)]) -> Request {
+        Request { token: String::new(), cmd: cmd.into(), args: args.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect() }
+    }
+
+    fn members(entries: &[(u8, &str)], version: u64) -> Msg {
+        Msg::Members { network: NET.into(), members: entries.iter().map(|(n, name)| testing::member(*n, name, "full")).collect(), version }
+    }
+
+    fn lists(rx: &mut mpsc::UnboundedReceiver<Msg>) -> Vec<(Vec<String>, u64)> {
+        let mut out = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let Msg::Members { members, version, .. } = msg {
+                out.push((members.into_iter().map(|m| m.name).collect(), version));
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn a_revoked_peer_stays_out_and_the_others_are_told() {
+        let _home = Home::new();
+        let shared = daemon("full").await;
+        let (mac, mut to_mac) = shared.link(&id(2));
+        let (_, mut to_laptop) = shared.link(&id(3));
+        command(&shared, &request("revoke", &[("name", "Laptop")])).unwrap();
+        assert_eq!(lists(&mut to_laptop), [(vec!["Heimserver".to_string(), "Mac".to_string()], 6)]);
+        lists(&mut to_mac);
+        // A member whose list has counted further still has it.
+        assert!(apply(&shared, &id(2), NET, &mac, members(&[(1, "Heimserver"), (2, "Mac"), (3, "Laptop")], 9)).unwrap());
+        assert!(member(&shared, &id(3)).is_none());
+        assert_eq!(lists(&mut to_mac), [(vec!["Heimserver".to_string(), "Mac".to_string()], 10)]);
+        // It is a member again only when a human on this machine says so.
+        command(&shared, &request("approve", &[("name", "Laptop"), ("rights", "read")])).unwrap();
+        assert_eq!(member(&shared, &id(3)).unwrap().rights, "read");
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_leaves_takes_its_invitations_and_rooms_with_it() {
+        let _home = Home::new();
+        for how in ["revoke", "list"] {
+            let shared = daemon("full").await;
+            let (mac, _to_mac) = shared.link(&id(2));
+            let (laptop, _to_laptop) = shared.link(&id(3));
+            let invite = Msg::RoomInvite {
+                room_id: "aa11".into(),
+                topic: "Do it".into(),
+                turn_budget: 1,
+                token_budget: 0,
+                project: None,
+                participants: vec![],
+                mode: "task".into(),
+                catch_up: None,
+                seq: 0,
+                lean: false,
+                model: None,
+            };
+            apply(&shared, &id(3), NET, &laptop, invite).unwrap();
+            assert_eq!(shared.invites.lock().unwrap().len(), 1);
+            let (cancel, cancelled) = watch::channel(false);
+            let (tx, _rx) = mpsc::channel(4);
+            shared.rooms.lock().unwrap().insert("bb22".into(), RoomHandle { topic: String::new(), role: "joined", tx, state: None, cancel, from: Some(id(3)) });
+            if how == "revoke" {
+                command(&shared, &request("revoke", &[("name", "Laptop")])).unwrap();
+            } else {
+                apply(&shared, &id(2), NET, &mac, members(&[(1, "Heimserver"), (2, "Mac")], 6)).unwrap();
+            }
+            assert!(command(&shared, &request("accept", &[("room", "aa11")])).is_err(), "{how}");
+            assert!(*cancelled.borrow(), "{how}");
+            assert!(!is_live_member(&shared, &id(3), &laptop), "{how}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_limited_peer_does_not_decide_who_is_a_member_here() {
+        let home = Home::new();
+        let shared = daemon("talk").await;
+        let (_, mut to_mac) = shared.link(&id(2));
+        let (laptop, _to_laptop) = shared.link(&id(3));
+        assert!(apply(&shared, &id(3), NET, &laptop, members(&[(1, "Heimserver"), (3, "Laptop"), (4, "Desktop")], 6)).unwrap());
+        assert!(member(&shared, &id(2)).is_some());
+        assert_eq!(member(&shared, &id(4)).unwrap().rights, "talk");
+        assert!(home.read("events.log").contains("added \"Desktop\", with rights talk"));
+        // A list without this machine ends the link to its sender, not the network.
+        assert!(!apply(&shared, &id(3), NET, &laptop, members(&[(3, "Laptop")], 7)).unwrap());
+        assert!(member(&shared, &id(2)).is_some() && member(&shared, &id(3)).is_none());
+        assert!(lists(&mut to_mac).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_list_that_is_refused_does_not_end_the_link() {
+        let _home = Home::new();
+        let shared = daemon("full").await;
+        let (mac, _to_mac) = shared.link(&id(2));
+        assert!(apply(&shared, &id(2), NET, &mac, members(&[(1, "Heimserver"), (2, "Mac")], u64::MAX)).unwrap());
+        assert!(member(&shared, &id(3)).is_some());
+        assert!(command(&shared, &request("revoke", &[("name", "Laptop")])).is_ok());
     }
 }
 
