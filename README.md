@@ -145,7 +145,7 @@ By default a room that agrees starts working at once, with full rights. [The det
 
 - two different accounts in one room
 - a real NAT between two networks
-- Windows, apart from automated runs of the demo and of the download
+- Windows, apart from automated runs of the demo, the download and the plugin's hook
 - a real usage limit (the handover was simulated)
 - a work phase with Hermes, or Qwen Code in a room
 - agents other than OpenCode, Codex, Qwen Code and Hermes

@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        The README lists what never ran: Windows, a real NAT between two networks, different accounts, and several agents. A short report that one of them worked or failed helps a lot.
+        The README lists what never ran: a room between Windows and a second machine, a real NAT between two networks, different accounts, and several agents. A short report that one of them worked or failed helps a lot.
   - type: input
     id: version
     attributes:

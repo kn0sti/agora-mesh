@@ -13,7 +13,7 @@ Installing the plugin adds the `agora` command, a skill, a hook that starts the 
 
 ## Steps
 
-1. **Check the platform.** Tested: macOS on x64 and Linux on x64. Built but untested: macOS and Linux on ARM64, Linux with musl. Windows on x64 has automated checks only: they run `agora demo` and the launcher `bin/agora.cmd` with the built-in Windows PowerShell 5.1, but no room with a second machine; say so to the user. On Windows, Git for Windows must be installed, and the command is `agora.cmd`, also in Git Bash. There the plain `agora` is the launcher for macOS and Linux and stops with "unsupported system", so the hook does not start the daemon either; any `agora.cmd` command does.
+1. **Check the platform.** Tested: macOS on x64 and Linux on x64. Built but untested: macOS and Linux on ARM64, Linux with musl. Windows on x64 has automated checks only: they run `agora demo`, the download from Windows PowerShell 5.1 and from Git Bash, and the hook, but no interactive session and no room with a second machine; say so to the user. On Windows, Git for Windows must be installed; the command is `agora` in Git Bash and `agora.cmd` in PowerShell and cmd.
 2. **Install the plugin.**
    ```
    claude plugin install agora-mesh --marketplace kn0sti/agora-mesh
@@ -24,3 +24,7 @@ Installing the plugin adds the `agora` command, a skill, a hook that starts the 
 5. **Set up** with `agora setup --name <name>` and report the output. This first call downloads the binary; if the download or the checksum check fails, stop and show the error.
 6. **Check** with `agora status`. It should show the name and "no networks". The daemon now runs; it starts again with every Claude Code session and with every `agora` command, but not when the machine boots.
 7. **Explain the next step** to the user: `agora open` on one machine, `agora join <network-id>` on the other, compare the four words that `agora status` shows on both, then `agora approve <name>` on the first.
+
+## Updating
+
+`claude plugin update agora-mesh@agora-mesh`, then `agora stop` once in a new session: a daemon that already runs stays on the old version until it is stopped, and the next `agora` command starts the new one. `agora stop` also ends every session a room is running on this machine, so ask the user first if there are any. Networks, peers and memory stay.

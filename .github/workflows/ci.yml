@@ -38,14 +38,15 @@ jobs:
       # The one end-to-end run on Windows: two daemons, a room, a work phase, git.
       - run: target/debug/agora.exe demo --fast
         timeout-minutes: 5
-      # The launcher as a first call runs it, in Windows PowerShell 5.1 and against a local
-      # stand-in for a release. Again from PowerShell 7, whose module path it then inherits.
+      # Both launchers as a first call runs them, agora.cmd in Windows PowerShell 5.1 and agora
+      # in Git Bash, against a local stand-in for a release. Again from PowerShell 7, whose
+      # module path agora.cmd then inherits.
       - run: ./tests/e2e-launcher.ps1
         shell: powershell
-        timeout-minutes: 5
+        timeout-minutes: 10
       - run: ./tests/e2e-launcher.ps1
         shell: pwsh
-        timeout-minutes: 5
+        timeout-minutes: 10
   macos:
     # macOS minutes count tenfold in a private repository: run them there only on request.
     if: github.event.repository.private == false || github.event_name == 'workflow_dispatch'

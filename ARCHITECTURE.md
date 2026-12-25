@@ -349,7 +349,7 @@ The repository is itself the plugin and its marketplace.
 | Part | File | What it does |
 |---|---|---|
 | Manifest | `.claude-plugin/plugin.json`, `marketplace.json` | name, version, the hosts the launcher reaches |
-| Launcher | `bin/agora`, `bin/agora.cmd` | on the Bash tool's path; on first use downloads the binary of the plugin's version for this platform from the GitHub release, checks it against `SHA256SUMS`, stores it under `~/.agora/bin/` |
+| Launcher | `bin/agora`, `bin/agora.cmd` | on the Bash tool's path, `agora` for macOS, Linux and Git Bash, `agora.cmd` for PowerShell and cmd; on first use downloads the binary of the plugin's version for this platform from the GitHub release, checks it against `SHA256SUMS`, stores it under `~/.agora/bin/` |
 | Skill | `skills/agora/SKILL.md` | tells a session when to use which command, to offer a peer's help on large tasks instead of imposing it, and what only the user decides; costs one line of context until it is used |
 | Hook | `hooks/` | at session start runs `agora status`, which starts the daemon on a machine that is set up |
 | Monitor | `monitors/monitors.json` | runs `agora events --follow`; Claude Code passes each line to the interactive session |
@@ -358,7 +358,7 @@ Nothing is written into the user's `CLAUDE.md`. Monitors are an experimental Cla
 
 Releases: a tag `vX.Y.Z` makes `.github/workflows/release.yml` build the binary for seven targets, write `SHA256SUMS` and publish a GitHub release; the tag, `Cargo.toml` and `plugin.json` must carry the same version.
 
-Verified: `claude plugin validate` passes; the launcher against a local stand-in for a release (download, reuse, tampered binary refused, missing checksum refused), on Windows as part of CI, in Windows PowerShell 5.1 and once against a published release; the release workflow built all seven binaries for `v0.1.0` and `v0.2.0`; the plugin installs from the marketplace, and a session then finds `agora`, which downloads the released binary and runs it. The plugin adds about 130 tokens to every session. Not verified: the hook and the monitor in an interactive session, and every binary except the one for macOS on x64.
+Verified: `claude plugin validate` passes; the launchers against a local stand-in for a release (download, reuse, tampered binary refused, missing checksum refused), as part of CI on Linux, macOS and Windows, there in Git Bash with the hook and in Windows PowerShell 5.1, which also downloads a published release once; the release workflow built all seven binaries for `v0.1.0` and `v0.2.0`; the plugin installs from the marketplace, and a session then finds `agora`, which downloads the released binary and runs it. The plugin adds about 130 tokens to every session. Not verified: the hook and the monitor in an interactive session, and every binary except the one for macOS on x64.
 
 ## 11. Measuring
 
@@ -392,6 +392,6 @@ Sessions that load a large `CLAUDE.md` and memory, or read files during a turn, 
 | Telling each session which harness the others run on | the rules of a room call the others "coding agents"; `agora peers` shows the harness to the human |
 | Lean start switches per agent | a Claude Code session is started without connectors and with only the tools it needs; for agents over the protocol only the connectors are left out |
 
-Not tested: traversal of a real NAT between two networks; Windows beyond `agora demo` and the launcher, which CI runs there; a real usage limit (it was simulated; utilization and reset time were read from real sessions); the work phase's takeover with real sessions; an agent writing to the shared memory on its own; peers on different accounts; the addresses of the providers the presets point at (sessions, rooms and work phases on other models ran through a reseller); the agents the presets name besides OpenCode, Qwen Code and Codex.
+Not tested: traversal of a real NAT between two networks; Windows beyond `agora demo`, the launchers and the hook, which CI runs there; a real usage limit (it was simulated; utilization and reset time were read from real sessions); the work phase's takeover with real sessions; an agent writing to the shared memory on its own; peers on different accounts; the addresses of the providers the presets point at (sessions, rooms and work phases on other models ran through a reseller); the agents the presets name besides OpenCode, Qwen Code and Codex.
 
-Known weak spots: a peer that is a member of two networks shared with the same peer uses one link, and member lists of the second network do not travel over it. An approved peer can still fill another peer's shared memory or its room queue; approval is the boundary, not a quota. On Windows the hook and the Bash tool of an interactive session run in Git Bash and call `bin/agora`, which knows only macOS and Linux; there `agora.cmd` has to be named.
+Known weak spots: a peer that is a member of two networks shared with the same peer uses one link, and member lists of the second network do not travel over it. An approved peer can still fill another peer's shared memory or its room queue; approval is the boundary, not a quota.
