@@ -1,0 +1,4 @@
+# cmd.exe finds its labels reliably only with CRLF; a POSIX shell fails on it.
+*.cmd      text eol=crlf
+*.sh       text eol=lf
+/bin/agora text eol=lf

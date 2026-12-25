@@ -23,6 +23,7 @@ tests/e2e-memory.sh            # shared memory
 tests/e2e-everyday.sh          # ask, delegate, review, peers, late joiners, lost peers
 tests/e2e-harness.sh           # harness profiles: other model services, other agents (needs python3)
 tests/e2e-demo.sh              # agora demo: finishes, leaves nothing behind, survives Ctrl-C
+tests/e2e-launcher.ps1         # Windows only: the launcher downloads, checks and refuses (needs python)
 ```
 
 The end-to-end scripts start two or three daemons on one machine and need network access, because the daemons find each other through iroh's public servers. They use no tokens: `tests/fake-claude.sh` stands in for Claude and answers from a script. Its switches (`FAKE_STUBBORN`, `FAKE_ASK`, `FAKE_SPLIT`, `FAKE_LIMIT`, `FAKE_DELAY`) are described at the top of the file. `tests/fake-acp.py` does the same for an agent that speaks the Agent Client Protocol.
