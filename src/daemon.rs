@@ -26,6 +26,16 @@ const REDIAL: Duration = Duration::from_secs(10);
 const MAX_ROOMS: usize = 2;
 /// Connections to the control port that have not proved yet that they belong to this user.
 const MAX_UNPROVEN: usize = 32;
+/// How long a peer that connects has for the handshake and its PEER_HELLO.
+const HANDSHAKE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
+/// Peers that can be at that point at the same time.
+const MAX_HANDSHAKES: usize = 256;
+/// How long writing one message may take before the link is given up.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Join requests that can wait for a human at the same time.
+const MAX_PENDING: usize = 32;
+/// Names of join requests that are kept for the peer that used them first.
+const MAX_ASKED: usize = 1000;
 /// Events one peer can cause here within `EVENT_WINDOW`. All peers that ask to join count as one.
 const MAX_EVENTS: u32 = 30;
 const EVENT_WINDOW: Duration = Duration::from_secs(10 * 60);
@@ -38,7 +48,7 @@ struct PendingJoin {
     id: String,
     network: String,
     tx: mpsc::UnboundedSender<Msg>,
-    conn: iroh::endpoint::Connection,
+    conn: Option<iroh::endpoint::Connection>,
 }
 
 /// A package or a task that waits for `agora go` on this machine.
@@ -82,6 +92,9 @@ pub struct Shared {
     invites: Mutex<HashMap<String, Invite>>,
     /// Join requests waiting for a human, by nickname.
     pending: Mutex<HashMap<String, PendingJoin>>,
+    /// Which peer asked to join under a name, in lower case. The name stays its
+    /// own when it disconnects, so that `agora approve` cannot meet another one.
+    asked: Mutex<HashMap<String, String>>,
     dialing: Mutex<HashSet<String>>,
     redial: Notify,
     /// Set by `agora stop`.
@@ -107,6 +120,7 @@ impl Shared {
             caused: Mutex::new(HashMap::new()),
             invites: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
+            asked: Mutex::new(HashMap::new()),
             dialing: Mutex::new(HashSet::new()),
             redial: Notify::new(),
             shutdown: Notify::new(),
@@ -596,23 +610,60 @@ async fn control_loop(shared: Arc<Shared>, listener: TcpListener, token: String)
 // ---------------------------------------------------------------- peer links
 
 async fn accept_loop(shared: Arc<Shared>) {
+    let slots = Arc::new(Semaphore::new(MAX_HANDSHAKES));
     while let Some(incoming) = shared.endpoint.accept().await {
+        let Ok(slot) = slots.clone().try_acquire_owned() else {
+            incoming.refuse();
+            continue;
+        };
         let shared = shared.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle_incoming(shared, incoming).await {
+            if let Err(e) = handle_incoming(shared, incoming, slot).await {
                 eprintln!("incoming connection ended: {e}");
             }
         });
     }
 }
 
-async fn handle_incoming(shared: Arc<Shared>, incoming: iroh::endpoint::Incoming) -> Result<()> {
-    let conn = incoming.await.map_err(|e| anyhow!("{e}"))?;
-    let peer = conn.remote_id().to_string();
-    let (mut send, mut recv) = conn.accept_bi().await.map_err(|e| anyhow!("{e}"))?;
+/// Notes a join request. Returns the name it goes by and whether it is new;
+/// none if too many wait already.
+fn ask_to_join(shared: &Shared, peer: &str, peer_name: &str, network: &str, tx: &mpsc::UnboundedSender<Msg>, conn: Option<iroh::endpoint::Connection>) -> Option<(String, bool)> {
+    let state = shared.state.lock().unwrap();
+    let mut pending = shared.pending.lock().unwrap();
+    let mut asked = shared.asked.lock().unwrap();
+    // It may have connected again: the request it made before goes.
+    let before: Vec<String> = pending.iter().filter(|(_, p)| p.id == peer).map(|(n, _)| n.clone()).collect();
+    for old in before.iter().filter_map(|n| pending.remove(n)).filter_map(|p| p.conn) {
+        old.close(0u32.into(), b"replaced");
+    }
+    if pending.len() >= MAX_PENDING {
+        return None;
+    }
+    // The name is the peer's own claim: only what is safe to show and to type is kept.
+    let full = asked.len() >= MAX_ASKED;
+    let name = members::unique_name(&state.free_name(peer_name, peer), peer, |name| match asked.get(&name.to_lowercase()) {
+        Some(id) => id != peer,
+        // No more names can be kept, so a new one has to show the id.
+        None => full && !name.contains(&peer[..6]),
+    });
+    if !full {
+        asked.insert(name.to_lowercase(), peer.to_string());
+    }
+    pending.insert(name.clone(), PendingJoin { id: peer.to_string(), network: network.to_string(), tx: tx.clone(), conn });
+    Some((name, before.is_empty()))
+}
 
+async fn handle_incoming(shared: Arc<Shared>, incoming: iroh::endpoint::Incoming, slot: OwnedSemaphorePermit) -> Result<()> {
     // A peer that connects and then says nothing does not get to hold the connection open.
-    let hello = tokio::time::timeout(Duration::from_secs(20), proto::read_msg(&mut recv)).await.map_err(|_| anyhow!("peer {} sent no PEER_HELLO", short(&peer)))??;
+    let handshake = async {
+        let conn = incoming.await.map_err(|e| anyhow!("{e}"))?;
+        let (send, mut recv) = conn.accept_bi().await.map_err(|e| anyhow!("{e}"))?;
+        let hello = proto::read_msg(&mut recv, || proto::MAX_STRANGER_FRAME).await?;
+        anyhow::Ok((conn, send, recv, hello))
+    };
+    let (conn, mut send, recv, hello) = tokio::time::timeout(HANDSHAKE, handshake).await.map_err(|_| anyhow!("a peer connected and sent no PEER_HELLO"))??;
+    drop(slot);
+    let peer = conn.remote_id().to_string();
     let Msg::Hello { peer_name, network, proof } = hello else {
         bail!("peer {} did not start with PEER_HELLO", short(&peer));
     };
@@ -628,7 +679,7 @@ async fn handle_incoming(shared: Arc<Shared>, incoming: iroh::endpoint::Incoming
         match state.network(&network) {
             None => Decision::Reject("unknown network"),
             Some(net) if net.status != NetStatus::Active => Decision::Reject("this peer is not a member yet"),
-            Some(net) if proto::proof(&net.secret, &peer) != proof => Decision::Reject("wrong network secret"),
+            Some(net) if !control::same(&proto::proof(&net.secret, &peer), &proof) => Decision::Reject("wrong network secret"),
             Some(net) if net.peers.iter().any(|m| m.id == peer) => match members::list(&state, &shared.me, &network) {
                 Some((members, version)) => Decision::Member(members, version),
                 None => Decision::Reject("unknown network"),
@@ -654,19 +705,12 @@ async fn handle_incoming(shared: Arc<Shared>, incoming: iroh::endpoint::Incoming
             sync_memory(&shared, &peer);
         }
         Decision::Pending => {
-            // The name is the peer's own claim: keep only what is safe to show and to type.
-            let nick;
-            let asked_before = {
-                let state = shared.state.lock().unwrap();
-                let mut pending = shared.pending.lock().unwrap();
-                let asked_before = pending.values().any(|p| p.id == peer);
-                pending.retain(|_, p| p.id != peer);
-                nick = members::unique_name(&state.free_name(&peer_name, &peer), &peer, |name| pending.keys().any(|k| k.eq_ignore_ascii_case(name)));
-                pending.insert(nick.clone(), PendingJoin { id: peer.clone(), network: network.clone(), tx: tx.clone(), conn: conn.clone() });
-                asked_before
+            let Some((nick, new)) = ask_to_join(&shared, &peer, &peer_name, &network, &tx, Some(conn.clone())) else {
+                // Not a refusal: the peer asks again later.
+                bail!("{MAX_PENDING} join requests wait already, so the one of {} is not taken", short(&peer));
             };
             // One event per peer, however often it reconnects while it waits.
-            if !asked_before {
+            if new {
                 eprintln!("join request from \"{nick}\" ({}), words: {}", short(&peer), proto::words(&shared.me, &peer));
                 shared.peer_event(STRANGERS, "join-request", &format!("\"{nick}\" wants to join; words: {} (agora approve {nick})", proto::words(&shared.me, &peer)));
             }
@@ -674,7 +718,7 @@ async fn handle_incoming(shared: Arc<Shared>, incoming: iroh::endpoint::Incoming
         }
     }
 
-    let result = run_link(&shared, &peer, &network, &tx, rx, send, recv).await;
+    let result = run_link(&shared, &peer, &network, &tx, rx, send, recv, false).await;
     cleanup_link(&shared, &peer, &tx);
     conn.close(0u32.into(), b"bye");
     result
@@ -737,7 +781,7 @@ async fn dial(shared: &Arc<Shared>, peer: &str, network: &str) -> Result<()> {
     shared.links.lock().unwrap().insert(peer.to_string(), conn.clone());
 
     let (tx, rx) = mpsc::unbounded_channel();
-    let result = run_link(shared, peer, network, &tx, rx, send, recv).await;
+    let result = run_link(shared, peer, network, &tx, rx, send, recv, true).await;
     cleanup_link(shared, peer, &tx);
     conn.close(0u32.into(), b"bye");
     result
@@ -755,7 +799,14 @@ fn cleanup_link(shared: &Shared, peer: &str, tx: &mpsc::UnboundedSender<Msg>) {
     shared.pending.lock().unwrap().retain(|_, p| !p.tx.same_channel(tx));
 }
 
+/// Writes a message to a peer, which has to take it within a while.
+async fn write(send: &mut SendStream, msg: &Msg) -> Result<()> {
+    tokio::time::timeout(WRITE_TIMEOUT, proto::write_msg(send, msg)).await.map_err(|_| anyhow!("the peer takes no messages"))?
+}
+
 /// One live link: forwards queued messages, sends heartbeats, applies what the peer says.
+/// `dialled` is true if this machine chose the peer.
+#[allow(clippy::too_many_arguments)]
 async fn run_link(
     shared: &Arc<Shared>,
     peer: &str,
@@ -764,13 +815,16 @@ async fn run_link(
     mut rx: mpsc::UnboundedReceiver<Msg>,
     mut send: SendStream,
     mut recv: RecvStream,
+    dialled: bool,
 ) -> Result<()> {
     // Reading has its own task: `select!` drops the losing branch, and a read
     // dropped halfway through a frame would lose its bytes and desynchronise the stream.
     let (frames, mut incoming) = mpsc::channel::<Result<Msg>>(64);
+    let (known, id, link) = (shared.clone(), peer.to_string(), tx.clone());
+    let limit = move || if dialled || is_live_member(&known, &id, &link) { proto::MAX_FRAME } else { proto::MAX_STRANGER_FRAME };
     let reader = tokio::spawn(async move {
         loop {
-            let msg = proto::read_msg(&mut recv).await;
+            let msg = proto::read_msg(&mut recv, &limit).await;
             let ended = msg.is_err();
             if frames.send(msg).await.is_err() || ended {
                 break;
@@ -797,14 +851,14 @@ async fn run_link(
                         Msg::Members { members, .. } => !members.iter().any(|m| m.id == peer),
                         _ => false,
                     };
-                    proto::write_msg(&mut send, &out).await?;
+                    write(&mut send, &out).await?;
                     if last {
                         let _ = send.finish();
                         tokio::time::sleep(Duration::from_millis(500)).await;
                         return Ok(());
                     }
                 }
-                _ = beat.tick() => proto::write_msg(&mut send, &Msg::Heartbeat).await?,
+                _ = beat.tick() => write(&mut send, &Msg::Heartbeat).await?,
                 // Measured from the last message heard, so our own heartbeats do not reset it.
                 _ = tokio::time::sleep_until(heard + DEAD_AFTER) => {
                     bail!("no heartbeat for {}s", DEAD_AFTER.as_secs());
@@ -1222,7 +1276,7 @@ fn command(shared: &Arc<Shared>, req: &Request) -> Result<String> {
             state.save()?;
             shared.redial.notify_one();
             Ok(format!(
-                "{WARNING}\n\nJoin request for network {} sent. Compare these four words with the other screen\nbefore the request is approved there:\n\n  {words}",
+                "{WARNING}\n\nJoin request for network {} sent. Compare these words with the other screen before\nthe request is approved there, all of them (a machine on 0.6.1 or older shows the first four):\n\n  {words}",
                 t.network
             ))
         }
@@ -1233,7 +1287,18 @@ fn command(shared: &Arc<Shared>, req: &Request) -> Result<String> {
             if !(1..=3).contains(&level) || !["full", "read", "talk"].contains(&rights.as_str()) {
                 bail!("level must be 1, 2 or 3 and rights one of full, read, talk");
             }
-            let Some(p) = shared.pending.lock().unwrap().remove(&name) else {
+            let words = req.args.get("words").filter(|w| !w.trim().is_empty());
+            let p = {
+                let mut pending = shared.pending.lock().unwrap();
+                let id = pending.get(&name).map(|p| p.id.clone());
+                if let (Some(typed), Some(id)) = (words, &id)
+                    && !proto::words_match(typed, &proto::words(&shared.me, id))
+                {
+                    bail!("not approved: these are not the words of \"{name}\" (see `agora status`)");
+                }
+                pending.remove(&name)
+            };
+            let Some(p) = p else {
                 return approve_again(shared, &name, level, &rights);
             };
             let (members, version, my_name) = {
@@ -1244,7 +1309,9 @@ fn command(shared: &Arc<Shared>, req: &Request) -> Result<String> {
                 (members, version, state.name.clone())
             };
             shared.conns.lock().unwrap().insert(p.id.clone(), p.tx.clone());
-            shared.links.lock().unwrap().insert(p.id.clone(), p.conn.clone());
+            if let Some(conn) = p.conn {
+                shared.links.lock().unwrap().insert(p.id.clone(), conn);
+            }
             p.tx.send(Msg::Approve { peer_name: my_name, members, version }).map_err(|_| anyhow!("the peer disconnected; it will ask again"))?;
             broadcast_members(shared, &p.network);
             sync_memory(shared, &p.id);
@@ -2082,6 +2149,68 @@ mod peer_tests {
         assert!(!apply(&shared, &id(3), NET, &laptop, members(&[(3, "Laptop")], 7)).unwrap());
         assert!(member(&shared, &id(2)).is_some() && member(&shared, &id(3)).is_none());
         assert!(lists(&mut to_mac).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_name_that_was_shown_stays_with_the_peer_that_used_it() {
+        let _home = Home::new();
+        let shared = daemon("full").await;
+        let ask = |n: u8, name: &str| {
+            let (tx, rx) = mpsc::unbounded_channel();
+            (ask_to_join(&shared, &id(n), name, NET, &tx, None).unwrap(), tx, rx)
+        };
+        let ((name, new), tx, _rx) = ask(4, "Desktop");
+        assert_eq!((name.as_str(), new), ("Desktop", true));
+        // The human compares the words. The peer disconnects, and another one asks with its name.
+        cleanup_link(&shared, &id(4), &tx);
+        let ((other, _), _tx, _rx) = ask(5, "desktop");
+        assert_eq!(other, format!("desktop-{}", &id(5)[..6]));
+        assert!(command(&shared, &request("approve", &[("name", "Desktop")])).is_err());
+        assert!(member(&shared, &id(5)).is_none());
+        // Back again, it has its name; asking twice makes one request.
+        ask(4, "Desktop");
+        let ((name, new), _tx, _rx) = ask(4, "Desktop");
+        assert_eq!((name.as_str(), new, shared.pending.lock().unwrap().len()), ("Desktop", false, 2));
+        // Words that were typed have to be the right ones.
+        let words = proto::words(&id(1), &id(4));
+        let wrong = proto::words(&id(1), &id(5));
+        assert!(command(&shared, &request("approve", &[("name", "Desktop"), ("words", &wrong)])).unwrap_err().to_string().contains("not the words"));
+        assert!(command(&shared, &request("approve", &[("name", "Desktop"), ("words", &words)])).unwrap().contains(&words));
+        assert!(member(&shared, &id(4)).is_some());
+        // Only so many requests wait.
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let taken = (10..100).filter(|n| ask_to_join(&shared, &id(*n), "x", NET, &tx, None).is_some()).count();
+        assert_eq!(taken, MAX_PENDING - 1);
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_connects_has_to_say_who_it_is_soon() {
+        let _home = Home::new();
+        let shared = daemon("full").await;
+        shared.endpoint.set_alpns(vec![ALPN.to_vec()]);
+        let stranger = Endpoint::builder(presets::Minimal).bind().await.unwrap();
+        for case in ["no stream", "no hello", "large hello"] {
+            let dial = async {
+                let conn = stranger.connect(shared.endpoint.addr(), ALPN).await.unwrap();
+                let mut stream = None;
+                if case != "no stream" {
+                    let (send, _recv) = stream.insert(conn.open_bi().await.unwrap());
+                    let size: u32 = if case == "no hello" { 100 } else { 500_000 };
+                    send.write_all(&size.to_be_bytes()).await.unwrap();
+                }
+                conn.closed().await;
+            };
+            let slots = Arc::new(Semaphore::new(1));
+            let serve = async {
+                let incoming = shared.endpoint.accept().await.unwrap();
+                handle_incoming(shared.clone(), incoming, slots.clone().try_acquire_owned().unwrap()).await
+            };
+            let started = std::time::Instant::now();
+            let (ended, ()) = tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(serve, dial) }).await.expect("the connection is closed");
+            let error = ended.unwrap_err().to_string();
+            assert!(error.contains(if case == "large hello" { "frame too large" } else { "sent no PEER_HELLO" }), "{case}: {error}");
+            assert!(started.elapsed() < Duration::from_secs(5) && slots.available_permits() == 1, "{case}");
+        }
     }
 
     #[tokio::test]

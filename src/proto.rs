@@ -5,7 +5,10 @@ use iroh::endpoint::{RecvStream, SendStream};
 use serde::{Deserialize, Serialize};
 
 pub const ALPN: &[u8] = b"agora-mesh/0";
-const MAX_FRAME: u32 = 1 << 20;
+/// The largest message on a link to a member.
+pub const MAX_FRAME: u32 = 1 << 20;
+/// The largest one of a peer that is not approved. All it sends is a PEER_HELLO and heartbeats.
+pub const MAX_STRANGER_FRAME: u32 = 1 << 14;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Member {
@@ -265,11 +268,13 @@ pub async fn write_msg(send: &mut SendStream, msg: &Msg) -> Result<()> {
     Ok(())
 }
 
-pub async fn read_msg(recv: &mut RecvStream) -> Result<Msg> {
+/// Reads one message. `limit` is asked for the largest size once a message
+/// begins, because a peer can be approved while this waits for it.
+pub async fn read_msg(recv: &mut RecvStream, limit: impl Fn() -> u32) -> Result<Msg> {
     let mut len = [0u8; 4];
     recv.read_exact(&mut len).await.map_err(|e| anyhow!("{e}"))?;
     let len = u32::from_be_bytes(len);
-    if len > MAX_FRAME {
+    if len > limit() {
         bail!("frame too large: {len}");
     }
     let mut buf = vec![0u8; len as usize];
@@ -308,11 +313,33 @@ const WORDS: [&str; 64] = [
     "thistle", "timber", "tulip", "umber", "valley", "velvet", "walnut", "willow", "winter", "zephyr",
 ];
 
-/// Four words both humans compare before approving. Same on both sides.
+/// Sixteen bits as a made-up word that can be read out: "babad", "lusab".
+fn made_up_word(bits: u16) -> String {
+    let consonant = |shift: u16| b"bdfghjklmnprstvz"[(bits >> shift & 15) as usize] as char;
+    let vowel = |shift: u16| b"aiou"[(bits >> shift & 3) as usize] as char;
+    [consonant(12), vowel(10), consonant(6), vowel(4), consonant(0)].iter().collect()
+}
+
+/// How many of the words a version before 0.6.2 shows.
+pub const OLD_WORDS: usize = 4;
+
+/// Eight words both humans compare before approving. Same on both sides. The
+/// first four are all that versions before 0.6.2 show; they hold 24 bits, which
+/// somebody who tries many keys can match, and the other four hold 64 more.
 pub fn words(id_a: &str, id_b: &str) -> String {
     let (a, b) = if id_a <= id_b { (id_a, id_b) } else { (id_b, id_a) };
-    let h = blake3::hash(format!("agora-words|{a}|{b}").as_bytes());
-    h.as_bytes()[..4].iter().map(|x| WORDS[(*x & 63) as usize]).collect::<Vec<_>>().join(" ")
+    let hash = |purpose: &str| *blake3::hash(format!("{purpose}|{a}|{b}").as_bytes()).as_bytes();
+    let known = hash("agora-words")[..OLD_WORDS].iter().map(|x| WORDS[(*x & 63) as usize].to_string()).collect::<Vec<_>>();
+    let more = hash("agora-words-2")[..8].chunks(2).map(|x| made_up_word(u16::from_be_bytes([x[0], x[1]]))).collect::<Vec<_>>();
+    [known, more].concat().join(" ")
+}
+
+/// Whether the words a human typed are the ones of this pair: all eight, or the
+/// four that an earlier version shows.
+pub fn words_match(typed: &str, words: &str) -> bool {
+    let typed: Vec<String> = typed.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect();
+    let words: Vec<&str> = words.split(' ').collect();
+    (typed.len() == words.len() || typed.len() == OLD_WORDS) && typed.iter().zip(&words).all(|(a, b)| a == b)
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -360,7 +387,20 @@ mod tests {
     fn words_are_symmetric_and_bound_to_ids() {
         assert_eq!(words("a", "b"), words("b", "a"));
         assert_ne!(words("a", "b"), words("a", "c"));
-        assert_eq!(words("a", "b").split(' ').count(), 4);
+        assert_eq!(words("a", "b").split(' ').count(), 8);
+        // The first four are what a machine on 0.6.1 shows for the same pair.
+        assert_eq!(words("a", "b").split(' ').take(4).collect::<Vec<_>>(), ["raven", "timber", "saffron", "anchor"]);
+        assert_eq!((made_up_word(0), made_up_word(0xffff)), ("babab".to_string(), "zuzuz".to_string()));
+    }
+
+    #[test]
+    fn typed_words_are_the_ones_of_the_pair() {
+        let all = words("a", "b");
+        let four = all.split(' ').take(4).collect::<Vec<_>>().join(" ");
+        assert!(words_match(&all, &all) && words_match(&all.to_uppercase().replace(' ', ", "), &all) && words_match(&four, &all));
+        for wrong in ["", "amber", &all[..all.len() - 1], &four[1..], &words("a", "c"), &format!("{four} babab")] {
+            assert!(!words_match(wrong, &all), "{wrong}");
+        }
     }
 
     #[test]

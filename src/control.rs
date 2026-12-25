@@ -70,7 +70,7 @@ fn proof(token: &str, side: &str, command: &str, daemon: &str) -> String {
 }
 
 /// Compares in the same time wherever the two differ.
-fn same(a: &str, b: &str) -> bool {
+pub fn same(a: &str, b: &str) -> bool {
     blake3::hash(a.as_bytes()) == blake3::hash(b.as_bytes())
 }
 

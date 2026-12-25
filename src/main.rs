@@ -65,9 +65,12 @@ enum Cmd {
     Open,
     /// Ask to join a network
     Join { network_id: String },
-    /// Approve a join request after comparing the four words
+    /// Approve a join request after comparing the words on both screens
     Approve {
         name: String,
+        /// The words you compared; the request is approved only if they are its words
+        #[arg(long, default_value = "")]
+        words: String,
         /// Knowledge level 1, 2 or 3
         #[arg(long, default_value = "1")]
         level: String,
@@ -334,7 +337,7 @@ fn main() -> Result<()> {
         Cmd::Status => call("status", &[]),
         Cmd::Open => call("open", &[]),
         Cmd::Join { network_id } => call("join", &[("ticket", network_id)]),
-        Cmd::Approve { name, level, rights } => call("approve", &[("name", name), ("level", level), ("rights", rights)]),
+        Cmd::Approve { name, words, level, rights } => call("approve", &[("name", name), ("words", words), ("level", level), ("rights", rights)]),
         Cmd::Reject { name } => call("reject", &[("name", name)]),
         Cmd::Revoke { name } => call("revoke", &[("name", name)]),
         Cmd::Discuss { topic, with, turns, tokens, project, remember, lean, model, harness, approve, work_minutes, work_tokens } => call(
