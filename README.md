@@ -10,7 +10,7 @@ You have a laptop and a desktop, each with a coding agent. Today you copy contex
 - **Every machine keeps its own login and files.** agora-mesh never sees a login or a key.
 - **Nothing to host.** No VPN, no server of your own, no MCP. Machines connect directly with end-to-end encryption. Public [iroh](https://www.iroh.computer) relays help them find each other, and carry the traffic if no direct path exists.
 
-> **Early development, version 0.6.0.** An independent community project, not affiliated with Anthropic. [What has and has not been tested](#what-has-been-tested).
+> **Early development, version 0.6.1.** An independent community project, not affiliated with Anthropic. [What has and has not been tested](#what-has-been-tested).
 
 ## Try it in one minute
 
@@ -145,7 +145,7 @@ By default a room that agrees starts working at once, with full rights. [The det
 
 - two different accounts in one room
 - a real NAT between two networks
-- Windows, apart from an automated demo run
+- Windows, apart from automated runs of the demo and of the download
 - a real usage limit (the handover was simulated)
 - a work phase with Hermes, or Qwen Code in a room
 - agents other than OpenCode, Codex, Qwen Code and Hermes

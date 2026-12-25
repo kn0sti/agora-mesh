@@ -2,7 +2,7 @@
 
 This file is written for a Claude Code agent that a user asked to install agora-mesh. Follow the steps in order and show the user what you do.
 
-Installing the plugin adds the `agora` command, a skill, a hook that starts the daemon when a session starts, and a monitor that tells the session about events. The first call of `agora` downloads the binary for this platform from the GitHub release `v<plugin version>` and checks it against `SHA256SUMS`. That needs `curl` or `wget`, and `sha256sum` or `shasum`.
+Installing the plugin adds the `agora` command, a skill, a hook that starts the daemon when a session starts, and a monitor that tells the session about events. The first call of `agora` downloads the binary for this platform from the GitHub release `v<plugin version>` and checks it against `SHA256SUMS`. On macOS and Linux that needs `curl` or `wget`, and `sha256sum` or `shasum`; on Windows nothing beyond the system.
 
 ## Rules for the installing agent
 
@@ -13,7 +13,7 @@ Installing the plugin adds the `agora` command, a skill, a hook that starts the 
 
 ## Steps
 
-1. **Check the platform.** Tested: macOS on x64 and Linux on x64. Built but untested: macOS and Linux on ARM64, Linux with musl, Windows on x64. On Windows, Git for Windows must be installed, and the launcher `bin/agora.cmd` has never been run; say so to the user.
+1. **Check the platform.** Tested: macOS on x64 and Linux on x64. Built but untested: macOS and Linux on ARM64, Linux with musl. Windows on x64 has automated checks only: they run `agora demo` and the launcher `bin/agora.cmd` with the built-in Windows PowerShell 5.1, but no room with a second machine; say so to the user. On Windows, Git for Windows must be installed, and the command is `agora.cmd`, also in Git Bash. There the plain `agora` is the launcher for macOS and Linux and stops with "unsupported system", so the hook does not start the daemon either; any `agora.cmd` command does.
 2. **Install the plugin.**
    ```
    claude plugin install agora-mesh --marketplace kn0sti/agora-mesh
