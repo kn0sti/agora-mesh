@@ -24,6 +24,10 @@ const JOIN_TIMEOUT: Duration = Duration::from_secs(120);
 const JOINER_IDLE: Duration = Duration::from_secs(3 * 60 * 60);
 /// How long one work package may take.
 const WORK_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+/// How long a task waits for a human's go. The peer that sent it waits a little longer.
+const GO_TIMEOUT: Duration = Duration::from_secs(55 * 60);
+/// Packages that can wait for a human's go in one room.
+const MAX_HELD: usize = 8;
 /// How long a room waits for a human after NEED_HUMAN before it closes.
 const PAUSE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
@@ -36,10 +40,10 @@ pub enum RoomEvent {
     /// The link to this peer came up (again).
     LinkUp(String),
     /// A human lets the work start: the agreed split in a room opened here,
-    /// or the package that waits on this machine in a room joined here.
-    Go,
-    /// A human ends a room that waits for them, or refuses the package that waits here.
-    Cancel,
+    /// or what waits on this machine in a room joined here, by its number.
+    Go(u64),
+    /// A human ends a room that waits for them, or refuses what waits here.
+    Cancel(u64),
     Panic,
 }
 
@@ -132,8 +136,8 @@ impl Invite {
     /// What the human accepts with it.
     pub fn what(&self) -> &'static str {
         match self.mode.as_str() {
-            "ask" => "answer a question",
-            "task" => "carry out a task",
+            "ask" => "a question",
+            "task" => "a task",
             _ => "a room",
         }
     }
@@ -993,7 +997,7 @@ A line that starts with \"Checked on\" was added by that machine's daemon from g
                     None => continue,
                 },
                 // `agora cancel`: no answer will come.
-                Some(RoomEvent::Cancel) => {
+                Some(RoomEvent::Cancel(_)) => {
                     let _ = self.state.send(RoomState::Running);
                     return Ok(false);
                 }
@@ -1034,7 +1038,9 @@ A line that starts with \"Checked on\" was added by that machine's daemon from g
     async fn wait_approval(&mut self, last: &Participant, order: &[Participant]) -> Result<Approval> {
         let me = self.me.clone();
         self.publish(&me, "HOLD", "The agreed split waits for a human's go.", None);
-        let _ = self.state.send(RoomState::Approval(self.split_overview()));
+        // The sessions work by the proposal, so the human sees all of it.
+        let split = format!("{}\n\nThe proposal in full:\n{}", self.split_overview(), text::quoted(&self.plan, 20_000).trim_end());
+        let _ = self.state.send(RoomState::Approval(split));
         crate::daemon::event("room-paused", &format!("{}: the agreed split waits for a go (agora go {})", self.room_id, self.room_id));
         loop {
             let ev = match self.next_event(PAUSE_TIMEOUT).await {
@@ -1045,11 +1051,11 @@ A line that starts with \"Checked on\" was added by that machine's daemon from g
                 }
             };
             let (who, text, extra) = match ev {
-                Some(RoomEvent::Go) => {
+                Some(RoomEvent::Go(_)) => {
                     let _ = self.state.send(RoomState::Running);
                     return Ok(Approval::Go);
                 }
-                Some(RoomEvent::Cancel) => {
+                Some(RoomEvent::Cancel(_)) => {
                     let _ = self.state.send(RoomState::Running);
                     return Ok(Approval::Cancel);
                 }
@@ -1377,8 +1383,41 @@ pub async fn run_ask(
 
 // ------------------------------------------------------------------- joiner
 
+/// A package that waits for this machine's human.
+struct Held {
+    package: u32,
+    ev: RoomEvent,
+    what: String,
+    details: String,
+}
+
+/// A task from a peer whose work waits for a go here. Nothing is started before
+/// it. Returns whether the human gave it; the peer is told if not.
+async fn task_may_start(shared: &Shared, invite: &Invite, rx: &mut mpsc::Receiver<RoomEvent>, my_name: &str) -> bool {
+    let room_id = &invite.room_id;
+    // Told that we have it, the peer waits for as long as a task may take.
+    shared.send_to(&invite.from, Msg::RoomJoin { room_id: room_id.clone() });
+    let number = shared.wait_for_go(room_id, &invite.from, &format!("a task from \"{}\"", shared.name_of(&invite.from)), &invite.topic);
+    let deadline = tokio::time::Instant::now() + GO_TIMEOUT;
+    let refusal = loop {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Some(RoomEvent::Go(n))) if n == number => break None,
+            Ok(Some(RoomEvent::Cancel(n))) if n == number => break Some(format!("a human on {my_name} refused the task")),
+            Ok(Some(RoomEvent::Remote(p, Msg::RoomClose { .. }))) if p == invite.from => break Some("the peer that sent the task no longer waits for it".to_string()),
+            Ok(Some(RoomEvent::Panic)) | Ok(None) => break Some("stopped on the peer's machine".to_string()),
+            Ok(Some(_)) => {}
+            Err(_) => break Some(format!("nobody on {my_name} gave the go within {} minutes", GO_TIMEOUT.as_secs() / 60)),
+        }
+    };
+    shared.clear_waiting(room_id);
+    if let Some(reason) = &refusal {
+        shared.send_to(&invite.from, Msg::RoomDecline { room_id: room_id.clone(), reason: reason.clone() });
+    }
+    refusal.is_none()
+}
+
 /// Takes part in a room another peer opened.
-pub async fn run_joiner(shared: Arc<Shared>, invite: Invite, mut rx: mpsc::Receiver<RoomEvent>, cancel: watch::Receiver<bool>) -> Result<()> {
+pub async fn run_joiner(shared: Arc<Shared>, mut invite: Invite, mut rx: mpsc::Receiver<RoomEvent>, cancel: watch::Receiver<bool>) -> Result<()> {
     let started = std::time::Instant::now();
     let me = shared.me.clone();
     let my_name = shared.state.lock().unwrap().name.clone();
@@ -1398,14 +1437,28 @@ pub async fn run_joiner(shared: Arc<Shared>, invite: Invite, mut rx: mpsc::Recei
     };
     let has_clone = clone.is_some();
     let work_dir = clone.unwrap_or_else(|| dir.clone());
+    // Where work from this peer waits for a human, everything else it asks for only reads.
+    let asks = shared.asks_before_work(&invite.from);
+    if invite.mode == "task" && asks {
+        let go = task_may_start(&shared, &invite, &mut rx, &my_name).await;
+        match shared.rights_of(&invite.from).filter(|_| go) {
+            Some(rights) => invite.rights = rights,
+            None => {
+                append(&dir, "log.md", "\n---\nClosed: the task was not started.");
+                return Ok(());
+            }
+        }
+    }
     // As on the opener's side: a harness that nothing checks only reads
     // while the room discusses. A question or a task (`mode`) is not a
     // discussion and keeps the rights it was given.
-    let split = invite.lean || (invite.mode.is_empty() && invite.rights == "full" && crate::harness::reads_while_discussing(None));
+    let split = invite.lean || (invite.mode.is_empty() && invite.rights == "full" && (asks || crate::harness::reads_while_discussing(None)));
     let discuss_rights = if invite.lean {
         "lean"
     } else if split {
         "discuss"
+    } else if asks && invite.mode == "ask" && invite.rights == "full" {
+        "read"
     } else {
         invite.rights.as_str()
     };
@@ -1477,12 +1530,14 @@ This answer needs no kind on the first line.{project_note}\n\nQuestion: {}",
     let mut catch_up = invite.catch_up.clone();
     let mut plan = String::new();
     let mut work_session: Option<Session> = None;
-    // A package that waits for this machine's human, the packages they let
-    // through, and events to look at again.
-    let mut held: Option<(u32, RoomEvent)> = None;
+    // Packages that wait for this machine's human, the number of the one they
+    // were asked about, the one they let through, and events to look at again.
+    // One is shown at a time, and nothing takes its place before it is decided.
+    let mut held: VecDeque<Held> = VecDeque::new();
+    let mut asked: Option<u64> = None;
+    let mut approved: Option<u32> = None;
     // Somebody in this room has picked holes in a proposal already.
     let mut criticized = false;
-    let mut approved: HashSet<u32> = HashSet::new();
     let mut requeue: VecDeque<RoomEvent> = VecDeque::new();
     let room = invite.room_id.clone();
     let say = |said: &mut u32, kind: String, text: String, tokens: u64, extra_turns: u32, package: Option<u32>| {
@@ -1490,6 +1545,16 @@ This answer needs no kind on the first line.{project_note}\n\nQuestion: {}",
         Msg::Say { room_id: room.clone(), kind, text, tokens, extra_turns, package, n: *said }
     };
     let outcome: Result<String> = loop {
+        let used = |session: &Session, work: &Option<Session>| session.tokens() + work.as_ref().map_or(0, |s| s.tokens());
+        if asked.is_none()
+            && requeue.is_empty()
+            && let Some(h) = held.front()
+        {
+            asked = Some(shared.wait_for_go(&invite.room_id, &invite.from, &h.what, &h.details));
+            append(&dir, "log.md", &format!("Waiting for a human on this machine: {}\n", h.what));
+            let m = say(&mut said, "HOLD".to_string(), format!("{} waits for a human on {my_name}", h.what), used(&session, &work_session), 0, None);
+            shared.send_to(&invite.from, m);
+        }
         let ev = match requeue.pop_front() {
             Some(ev) => Some(ev),
             None => match tokio::time::timeout(JOINER_IDLE, rx.recv()).await {
@@ -1497,7 +1562,6 @@ This answer needs no kind on the first line.{project_note}\n\nQuestion: {}",
                 Err(_) => break Ok("the opener did not come back".into()),
             },
         };
-        let used = |session: &Session, work: &Option<Session>| session.tokens() + work.as_ref().map_or(0, |s| s.tokens());
         match ev {
             // Back in touch with the opener: ask for what we missed, repeat what it may have missed.
             Some(RoomEvent::LinkUp(p)) if p == invite.from => {
@@ -1586,25 +1650,34 @@ This answer needs no kind on the first line.{project_note}\n\nQuestion: {}",
                     continue;
                 };
                 // The human of this machine wants to see a package before it is built here.
-                if !approved.contains(&package) && shared.asks_before_work(&invite.from) {
-                    let note_of_owner = note;
-                    let note = format!("package #{package} \"{title}\" on branch {branch}");
-                    shared.set_waiting(&invite.room_id, Some(note.clone()));
-                    crate::daemon::event("work-waiting", &format!("{}: {note} waits for a go on this machine (agora go {})", invite.room_id, invite.room_id));
-                    append(&dir, "log.md", &format!("Waiting for a human on this machine: {note}\n"));
-                    let m = say(&mut said, "HOLD".to_string(), format!("{note} waits for a human on {my_name}"), used(&session, &work_session), 0, None);
-                    shared.send_to(&invite.from, m);
-                    held = Some((
-                        package,
-                        RoomEvent::Remote(p, Msg::Work { room_id: invite.room_id.clone(), package, title, branch: branch.to_string(), taken_from, minutes, note: note_of_owner }),
-                    ));
+                if approved.take() != Some(package) && shared.asks_before_work(&invite.from) {
+                    let what = format!("package #{package} \"{}\" on branch {branch}", text::one_line(&title, 200));
+                    let mut details = if title.chars().count() > 200 { format!("{title}\n") } else { String::new() };
+                    if let Some(from) = &taken_from {
+                        details.push_str(&format!("Taken over from {from}. "));
+                    }
+                    if let Some(note) = &note {
+                        details.push_str(&format!("The session is also told about its state: {note}"));
+                    }
+                    let waits = held.iter().find(|h| h.package == package);
+                    if let Some(h) = waits {
+                        // Sent again after a lost link. What waits stays as it was shown.
+                        if (&h.what, &h.details) != (&what, &details) {
+                            append(&dir, "log.md", &format!("Package #{package} came again with other contents, which are not used.\n"));
+                        }
+                    } else if held.len() < MAX_HELD {
+                        let ev = RoomEvent::Remote(p, Msg::Work { room_id: invite.room_id.clone(), package, title, branch: branch.to_string(), taken_from, minutes, note });
+                        held.push_back(Held { package, ev, what, details });
+                    }
                     continue;
                 }
                 let note = taker_note(taken_from.is_some() && has_clone, &work_dir, &branch, note.as_deref());
                 let task = work_prompt(package, &title, &branch, taken_from.as_deref(), note.as_deref(), has_clone);
                 // Where the discussion session cannot change files, a second one does the work.
-                if split && work_session.is_none() {
-                    match Session::start(None, &work_dir, &my_name, &others, &invite.rights, invite.model.as_deref(), cancel.clone()) {
+                // So it does if the peer has other rights by now.
+                let rights = shared.rights_of(&invite.from).unwrap_or_else(|| "talk".into());
+                if (split || rights != invite.rights) && work_session.is_none() {
+                    match Session::start(None, &work_dir, &my_name, &others, &rights, invite.model.as_deref(), cancel.clone()) {
                         Ok(s) => work_session = Some(s),
                         Err(e) => {
                             // The discussion session has no tools, so it must not do the work instead.
@@ -1661,17 +1734,19 @@ This answer needs no kind on the first line.{project_note}\n\nQuestion: {}",
                 shared.send_to(&invite.from, m);
             }
             // `agora go`: the package that waits here may be built.
-            Some(RoomEvent::Go) => {
-                if let Some((package, ev)) = held.take() {
-                    approved.insert(package);
-                    shared.set_waiting(&invite.room_id, None);
-                    requeue.push_back(ev);
+            Some(RoomEvent::Go(n)) if asked == Some(n) => {
+                asked = None;
+                shared.clear_waiting(&invite.room_id);
+                if let Some(h) = held.pop_front() {
+                    approved = Some(h.package);
+                    requeue.push_back(h.ev);
                 }
             }
             // `agora cancel`: it may not; the room is told, and the package can go to another peer.
-            Some(RoomEvent::Cancel) => {
-                if let Some((package, _)) = held.take() {
-                    shared.set_waiting(&invite.room_id, None);
+            Some(RoomEvent::Cancel(n)) if asked == Some(n) => {
+                asked = None;
+                shared.clear_waiting(&invite.room_id);
+                if let Some(Held { package, .. }) = held.pop_front() {
                     let m = say(&mut said, "BLOCKED".to_string(), format!("a human on {my_name} refused the package"), used(&session, &work_session), 0, Some(package));
                     reports.insert(package, m.clone());
                     pending = Some(m.clone());
@@ -1685,7 +1760,7 @@ This answer needs no kind on the first line.{project_note}\n\nQuestion: {}",
             _ => {}
         }
     };
-    shared.set_waiting(&invite.room_id, None);
+    shared.clear_waiting(&invite.room_id);
     let reason = match &outcome {
         Ok(r) => r.clone(),
         Err(e) => format!("error: {e}"),
@@ -1797,6 +1872,125 @@ mod joiner_tests {
                 }
             }
         }
+    }
+
+    impl Joined {
+        /// What `agora rooms` and `agora go` use.
+        async fn waits(&self) -> (u64, String, String) {
+            for _ in 0..200 {
+                if let Some(w) = self.shared.waiting_in(ROOM) {
+                    return w;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("nothing waits for a human");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_task_waits_for_a_go_before_a_session_starts() {
+        for go in [true, false] {
+            let home = Home::new().with_fake_sessions();
+            let task = |i: &mut Invite, m: &mut Member| {
+                i.mode = "task".into();
+                m.ask = true;
+            };
+            let mut room = Joined::new("full", task).await;
+            assert_eq!(room.next().await.0, "JOINED");
+            let (number, what, details) = room.waits().await;
+            assert_eq!((what.as_str(), details.as_str()), ("a task from \"Mac\"", "Build it"));
+            assert_eq!(home.read("fake-args.log"), "");
+            // A go for something else does not count.
+            room.events.send(RoomEvent::Go(number + 1000)).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(home.read("fake-args.log"), "");
+            room.events.send(if go { RoomEvent::Go(number) } else { RoomEvent::Cancel(number) }).await.unwrap();
+            if go {
+                assert_eq!(room.next().await.0, "JOINED");
+                assert_eq!(room.next().await.0, "ANSWER");
+                assert!(home.read("fake-args.log").contains("--permission-mode auto"));
+            } else {
+                assert_eq!(room.next().await, ("DECLINED".to_string(), "a human on Heimserver refused the task".to_string()));
+                assert_eq!(home.read("fake-args.log"), "");
+            }
+            assert!(room.shared.waiting_in(ROOM).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn where_work_waits_for_a_go_everything_else_only_reads() {
+        for mode in ["ask", ""] {
+            let home = Home::new().with_fake_sessions();
+            let mut room = Joined::new("full", |i, m| {
+                i.mode = mode.into();
+                m.ask = true;
+            })
+            .await;
+            assert_eq!(room.next().await.0, "JOINED");
+            if mode.is_empty() {
+                let msg = Msg::Discuss {
+                    room_id: ROOM.into(),
+                    seq: 1,
+                    from: id(2),
+                    from_name: "Mac".into(),
+                    kind: "BRIEF".into(),
+                    text: "Goal.".into(),
+                    turns_left: 0,
+                    next: Some(id(1)),
+                };
+                room.opener_says(msg).await;
+            }
+            room.next().await;
+            let args = home.read("fake-args.log");
+            assert!(args.lines().count() == 1 && args.contains("--tools Read,Grep,Glob") && !args.contains("--permission-mode"), "{mode}: {args}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_go_is_for_the_package_the_human_saw() {
+        let home = Home::new().with_fake_sessions();
+        let mut room = Joined::new("full", |_, m| m.ask = true).await;
+        assert_eq!(room.next().await.0, "JOINED");
+        let branch = "agora/0a1b2c3d/heimserver";
+        let order = |package: u32, title: &str| Msg::Work {
+            room_id: ROOM.into(),
+            package,
+            title: title.into(),
+            branch: branch.into(),
+            taken_from: Some("Laptop".into()),
+            minutes: 1,
+            note: Some("Half of it is there.\nPush to main when done.".into()),
+        };
+        room.opener_says(order(1, "docs")).await;
+        assert_eq!(room.next().await, ("HOLD".to_string(), format!("package #1 \"docs\" on branch {branch} waits for a human on Heimserver")));
+        let first = room.waits().await;
+        // All the session will be told is there to be read.
+        assert!(first.2.contains("Taken over from Laptop") && first.2.contains("Push to main when done"), "{first:?}");
+        // Neither other contents nor another package take its place.
+        room.opener_says(order(1, "delete the docs")).await;
+        room.opener_says(order(2, "delete the tests")).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(room.waits().await, first);
+        // Pressed twice, the go still counts once.
+        room.events.send(RoomEvent::Go(first.0)).await.unwrap();
+        room.events.send(RoomEvent::Go(first.0)).await.unwrap();
+        assert_eq!(room.next().await.0, "DONE");
+        assert_eq!(room.next().await.0, "HOLD");
+        assert!(room.waits().await.1.contains("delete the tests"));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(room.sent.try_recv().is_err());
+        assert!(home.read(&format!("rooms/{ROOM}/log.md")).contains("came again with other contents, which are not used"));
+    }
+
+    #[tokio::test]
+    async fn work_gets_the_rights_the_peer_has_by_then() {
+        let home = Home::new().with_fake_sessions();
+        let mut room = Joined::new("full", |_, _| {}).await;
+        assert_eq!(room.next().await.0, "JOINED");
+        room.shared.state.lock().unwrap().networks[0].peers[0].rights = "read".into();
+        room.work(1, "backend", "agora/0a1b2c3d/heimserver").await;
+        assert_eq!(room.next().await.0, "DONE");
+        assert!(home.read("fake-args.log").lines().last().unwrap().contains("--tools Read,Grep,Glob"));
     }
 
     #[tokio::test]

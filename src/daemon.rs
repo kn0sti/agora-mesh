@@ -67,6 +67,16 @@ struct PendingJoin {
     conn: iroh::endpoint::Connection,
 }
 
+/// A package or a task that waits for `agora go` on this machine.
+struct Waiting {
+    /// A go is for what the human saw. It carries this number, so that it does
+    /// not count for whatever waits next.
+    number: u64,
+    what: String,
+    /// All the session will be told besides, for `agora rooms`.
+    details: String,
+}
+
 pub struct Shared {
     pub me: String,
     endpoint: Endpoint,
@@ -81,8 +91,8 @@ pub struct Shared {
     activity: Mutex<HashMap<String, u32>>,
     /// The program each other peer's sessions run in, as far as it said.
     harnesses: Mutex<HashMap<String, proto::Harness>>,
-    /// Rooms joined here in which a package waits for this machine's human.
-    waiting: Mutex<HashMap<String, String>>,
+    /// What waits for this machine's human in rooms joined here.
+    waiting: Mutex<HashMap<String, Waiting>>,
     /// The block list again, apart from the state, so that a message can be
     /// screened on its way out wherever it is sent from.
     blocklist: Mutex<Vec<String>>,
@@ -153,13 +163,23 @@ impl Shared {
         self.state.lock().unwrap().networks.iter().flat_map(|n| n.peers.iter()).any(|m| m.id == peer && m.ask)
     }
 
-    /// Notes or clears the package that waits for this machine's human in a room.
-    pub fn set_waiting(&self, room: &str, note: Option<String>) {
-        let mut waiting = self.waiting.lock().unwrap();
-        match note {
-            Some(note) => waiting.insert(room.to_string(), note),
-            None => waiting.remove(room),
-        };
+    /// What a peer's sessions may do here as of now; nothing if it is no member any more.
+    pub fn rights_of(&self, peer: &str) -> Option<String> {
+        member(self, peer).map(|m| m.rights)
+    }
+
+    /// Something from a peer waits for this machine's human in a room. Returns its number.
+    pub fn wait_for_go(&self, room: &str, from: &str, what: &str, details: &str) -> u64 {
+        static NUMBER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let number = NUMBER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.waiting.lock().unwrap().insert(room.to_string(), Waiting { number, what: what.to_string(), details: details.to_string() });
+        let what = if self.may_speak_up(from) { text::one_line(what, 200) } else { format!("work from {}", self.name_of(from)) };
+        self.peer_event(from, "work-waiting", &format!("{room}: {what} waits for a go on this machine (agora rooms {room} shows all of it, agora go {room} starts it)"));
+        number
+    }
+
+    pub fn clear_waiting(&self, room: &str) {
+        self.waiting.lock().unwrap().remove(room);
     }
 
     pub fn notices_len(&self) -> usize {
@@ -1256,11 +1276,15 @@ fn command(shared: &Arc<Shared>, req: &Request) -> Result<String> {
                 if let Some(ask) = ask {
                     m.ask = ask;
                 }
-                let work = if m.ask { " A package from a room it opened waits for `agora go` here." } else { "" };
+                let work = if m.ask { " Work from it waits for `agora go` here: a package of a room it opened, and a task." } else { "" };
                 text = format!("\"{name}\" has level {} and rights {} on this machine.{work}", m.level, m.rights);
             }
             if text.is_empty() {
                 bail!("no peer named \"{name}\"");
+            }
+            let id = state.networks.iter().flat_map(|n| n.peers.iter()).find(|m| m.name == name).map(|m| m.id.clone());
+            if shared.rooms.lock().unwrap().values().any(|r| r.from.is_some() && r.from == id) {
+                text.push_str(" A session it already has here keeps the rights it started with; `agora panic` stops it.");
             }
             state.save()?;
             Ok(text)
@@ -1398,9 +1422,14 @@ fn command(shared: &Arc<Shared>, req: &Request) -> Result<String> {
         "rooms" => Ok(rooms(shared, req.args.get("room").map(String::as_str).filter(|r| !r.is_empty()))),
         "accept" => {
             let id = arg("room")?;
-            let invite = shared.invites.lock().unwrap().remove(&id).ok_or_else(|| anyhow!("no invitation for room {id}"))?;
+            let mut invite = shared.invites.lock().unwrap().remove(&id).ok_or_else(|| anyhow!("no invitation for room {id}"))?;
+            // What counts is what the peer may do now, not when it asked.
+            let m = member(shared, &invite.from).ok_or_else(|| anyhow!("the peer that sent this invitation is no longer a member"))?;
+            invite.rights = m.rights.clone();
+            let go = if m.ask && invite.mode != "ask" { " Work waits for your `agora go` before it starts." } else { "" };
+            let text = format!("Joined room {id}: {} of \"{}\", with rights {}.{go} Follow it with `agora watch {id}`.", invite.what(), m.name, m.rights);
             start_joiner(shared, invite);
-            Ok(format!("Joined room {id}. Follow it with `agora watch {id}`."))
+            Ok(text)
         }
         "decline" => {
             let id = arg("room")?;
@@ -1552,20 +1581,21 @@ async fn waiting_command(shared: &Arc<Shared>, req: &Request) -> Result<String> 
                 let room = rooms.get(&id).ok_or_else(|| anyhow!("no running room {id}"))?;
                 (room.tx.clone(), room.state.clone(), room.role == "opened")
             };
+            let waiting = shared.waiting.lock().unwrap().get(&id).map(|w| (w.number, w.what.clone()));
             let waits = match &state {
-                Some(state) => matches!(*state.borrow(), RoomState::Approval(_)) || (!go && matches!(*state.borrow(), RoomState::Paused(_))),
-                None => shared.waiting.lock().unwrap().contains_key(&id),
+                Some(state) => (matches!(*state.borrow(), RoomState::Approval(_)) || (!go && matches!(*state.borrow(), RoomState::Paused(_)))).then_some(0),
+                None => waiting.as_ref().map(|(number, _)| *number),
             };
-            if !waits {
+            let Some(number) = waits else {
                 bail!("room {id} is not waiting for {}", if go { "a go" } else { "a human" });
-            }
-            tx.try_send(if go { RoomEvent::Go } else { RoomEvent::Cancel }).map_err(|_| anyhow!("the room is not taking messages right now"))?;
+            };
+            tx.try_send(if go { RoomEvent::Go(number) } else { RoomEvent::Cancel(number) }).map_err(|_| anyhow!("the room is not taking messages right now"))?;
             if let Some(mut state) = state {
                 let _ = tokio::time::timeout(Duration::from_secs(3), state.changed()).await;
             }
             Ok(match (go, opened) {
                 (true, true) => format!("The work starts. `agora wait {id}` prints the result."),
-                (true, false) => "The package is being built on this machine.".to_string(),
+                (true, false) => format!("It is being built on this machine: {}", waiting.map(|(_, what)| what).unwrap_or_default()),
                 (false, true) => format!("The room closes without the work. `agora wait {id}` prints what was agreed."),
                 (false, false) => "Refused. The room is told.".to_string(),
             })
@@ -1752,15 +1782,18 @@ fn rooms(shared: &Shared, only: Option<&str>) -> String {
         if r.state.as_ref().is_some_and(|s| matches!(*s.borrow(), RoomState::Approval(_))) {
             out.push_str(&format!("    the agreed split waits for your go  (agora go {id})\n"));
         }
-        if let Some(note) = waiting.get(id) {
-            out.push_str(&format!("    {note} waits for your go  (agora go {id}, or agora cancel {id})\n"));
+        if let Some(w) = waiting.get(id) {
+            out.push_str(&format!("    {} waits for your go  (agora go {id}, or agora cancel {id})\n", w.what));
+            if !w.details.is_empty() {
+                out.push_str(&text::quoted(&w.details, shown));
+            }
         }
     }
     for (id, i) in shared.invites.lock().unwrap().iter().filter(|(id, _)| only.is_none_or(|o| o == id.as_str())) {
         // The name this machine knows the peer by, not the one the invitation gives.
         let from = &names.get(&i.from).map_or(short(&i.from), String::as_str);
         let short_topic = text::one_line(&i.topic, 200);
-        out.push_str(&format!("invitation {id} from \"{from}\" to {}: {short_topic}  (agora accept {id})\n", i.what()));
+        out.push_str(&format!("invitation {id} from \"{from}\" ({}): {short_topic}  (agora accept {id})\n", i.what()));
         // A human decides by this, so nothing of it is left out without a word.
         if only.is_some() || short_topic != i.topic {
             out.push_str(&text::quoted(&i.topic, shown));
@@ -1892,6 +1925,10 @@ impl Shared {
         Arc::new(Shared::new(endpoint, state, secret))
     }
 
+    pub fn waiting_in(&self, room: &str) -> Option<(u64, String, String)> {
+        self.waiting.lock().unwrap().get(room).map(|w| (w.number, w.what.clone(), w.details.clone()))
+    }
+
     pub fn link(&self, peer: &str) -> (mpsc::UnboundedSender<Msg>, mpsc::UnboundedReceiver<Msg>) {
         let (tx, rx) = mpsc::unbounded_channel();
         self.conns.lock().unwrap().insert(peer.to_string(), tx.clone());
@@ -2004,6 +2041,21 @@ mod peer_tests {
         assert!(lists(&mut to_mac).is_empty());
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_accepted_invitation_gets_the_rights_of_now() {
+        let home = Home::new().with_fake_sessions();
+        let shared = daemon("full").await;
+        let (laptop, mut to_laptop) = shared.link(&id(3));
+        apply(&shared, &id(3), NET, &laptop, invitation("aa11", "task", "Tidy up")).unwrap();
+        command(&shared, &request("trust", &[("name", "Laptop"), ("rights", "read")])).unwrap();
+        let text = command(&shared, &request("accept", &[("room", "aa11")])).unwrap();
+        assert!(text.contains(": a task of \"Laptop\", with rights read."), "{text}");
+        while !matches!(tokio::time::timeout(Duration::from_secs(20), to_laptop.recv()).await.unwrap().unwrap(), Msg::Say { .. }) {}
+        let args = home.read("fake-args.log");
+        assert!(args.contains("--tools Read,Grep,Glob") && !args.contains("--permission-mode"), "{args}");
+    }
+
     #[tokio::test]
     async fn an_invitation_shows_who_it_is_from_and_all_that_it_asks() {
         let _home = Home::new();
@@ -2012,7 +2064,7 @@ mod peer_tests {
         let task = format!("Tidy up.\n{}\nroom ffff  joined  x\u{1b}[2J\nThen push.", "Take your time. ".repeat(200));
         apply(&shared, &id(3), NET, &laptop, invitation("aa11", "task", &task)).unwrap();
         let shown = command(&shared, &request("rooms", &[])).unwrap();
-        assert!(shown.starts_with("invitation aa11 from \"Laptop\" to carry out a task: Tidy up."), "{shown}");
+        assert!(shown.starts_with("invitation aa11 from \"Laptop\" (a task): Tidy up."), "{shown}");
         assert!(!shown.lines().any(|l| l.starts_with("room ")) && !shown.contains('\u{1b}') && shown.contains(" more characters]"), "{shown}");
         let all = command(&shared, &request("rooms", &[("room", "aa11")])).unwrap();
         assert!(all.contains("      | room ffff") && all.ends_with("      | Then push.\n"), "{all}");
