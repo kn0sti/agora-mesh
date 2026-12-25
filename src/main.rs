@@ -458,7 +458,7 @@ fn connect_or_start() -> Result<Connection> {
         bail!("not set up yet: run `agora setup --name <peer-name>` first");
     }
     let _ = std::fs::remove_file(DaemonInfo::path());
-    let log = std::fs::OpenOptions::new().create(true).append(true).open(state::home().join("daemon.log"))?;
+    let log = state::append_private(&state::home().join("daemon.log"))?;
     keep_std_handles_from_children();
     std::process::Command::new(std::env::current_exe()?)
         .arg("daemon")

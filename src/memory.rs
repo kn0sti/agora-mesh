@@ -14,7 +14,7 @@ use iroh::{EndpointId, SecretKey, Signature};
 use serde::{Deserialize, Serialize};
 
 use crate::proto::valid_network_id;
-use crate::state::home;
+use crate::state::{home, private_dir, write_private};
 use crate::text;
 
 pub const IMPORTANCE: [&str; 3] = ["high", "normal", "low"];
@@ -132,9 +132,9 @@ pub fn load(network: &str) -> BTreeMap<String, MemEntry> {
 
 fn save(network: &str, entries: &BTreeMap<String, MemEntry>) -> Result<()> {
     let d = dir(network)?;
-    std::fs::create_dir_all(&d)?;
+    private_dir(&d)?;
     let tmp = d.join("entries.json.tmp");
-    std::fs::write(&tmp, serde_json::to_string(entries)?)?;
+    write_private(&tmp, &serde_json::to_string(entries)?)?;
     std::fs::rename(tmp, d.join("entries.json"))?;
     Ok(())
 }
@@ -229,8 +229,8 @@ fn store(entries: &mut BTreeMap<String, MemEntry>, entry: &MemEntry, mirror: Opt
         }
         if !old.deleted {
             let h = d.join("history");
-            std::fs::create_dir_all(&h)?;
-            std::fs::write(h.join(format!("{}.{}.md", old.id, old.clock)), old.render(names))?;
+            private_dir(&h)?;
+            write_private(&h.join(format!("{}.{}.md", old.id, old.clock)), &old.render(names))?;
         }
     }
     entries.insert(entry.id.clone(), entry.clone());
@@ -242,7 +242,7 @@ fn store(entries: &mut BTreeMap<String, MemEntry>, entry: &MemEntry, mirror: Opt
 /// Writes the readable file of one entry and the index of the network.
 fn write_files(d: &Path, entries: &BTreeMap<String, MemEntry>, changed: &MemEntry, mirror: Option<&str>, names: Names) -> Result<()> {
     let archive = d.join("archive");
-    std::fs::create_dir_all(&archive)?;
+    private_dir(&archive)?;
     let name = format!("{}.md", changed.id);
     let _ = std::fs::remove_file(d.join(&name));
     let _ = std::fs::remove_file(archive.join(&name));
@@ -253,7 +253,7 @@ fn write_files(d: &Path, entries: &BTreeMap<String, MemEntry>, changed: &MemEntr
     if !changed.deleted {
         // Low importance is kept but stays out of the index.
         let target = if changed.importance == "low" { archive.join(&name) } else { d.join(&name) };
-        std::fs::write(target, changed.render(names))?;
+        write_private(&target, &changed.render(names))?;
         if let (Some(m), true) = (&mirror_dir, changed.importance != "low") {
             std::fs::create_dir_all(m)?;
             std::fs::write(m.join(&name), changed.render(names))?;
@@ -263,7 +263,7 @@ fn write_files(d: &Path, entries: &BTreeMap<String, MemEntry>, changed: &MemEntr
     for e in entries.values().filter(|e| !e.deleted && e.importance != "low") {
         index.push_str(&format!("- [{}]({}.md) — {}, {}\n", e.shown_title(), e.id, e.importance, names(&e.author)));
     }
-    std::fs::write(d.join("INDEX.md"), index)?;
+    write_private(&d.join("INDEX.md"), &index)?;
     Ok(())
 }
 

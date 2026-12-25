@@ -17,7 +17,7 @@ use crate::memory::{self, MemEntry};
 use crate::project;
 use crate::proto::{self, ALPN, Capacity, Member, Msg, Participant, Ticket};
 use crate::room::{self, Invite, RoomEvent, RoomHandle, RoomState};
-use crate::state::{NetStatus, Network, State, home, write_private};
+use crate::state::{NetStatus, Network, State, append_private, home, private_home, write_private};
 use crate::text;
 
 const HEARTBEAT: Duration = Duration::from_secs(15);
@@ -305,7 +305,7 @@ pub fn event(kind: &str, text: &str) {
     notify(kind, &text);
     use std::io::Write;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(home().join("events.log")) {
+    if let Ok(mut f) = append_private(&home().join("events.log")) {
         let _ = writeln!(f, "{now}\t{kind}\t{text}");
     }
 }
@@ -495,6 +495,7 @@ pub fn secret_key_from_hex(hex: &str) -> Result<SecretKey> {
 pub async fn run() -> Result<()> {
     let mut state = State::load()?.ok_or_else(|| anyhow!("not set up yet: run `agora setup --name <peer-name>` first"))?;
     state.settle_names();
+    private_home()?;
     let secret = secret_key_from_hex(&state.secret_key)?;
     *NOTIFY.lock().unwrap() = state.notify.clone();
     let endpoint =

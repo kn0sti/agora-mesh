@@ -79,6 +79,48 @@ pub fn home() -> PathBuf {
     }
 }
 
+/// Creates a directory, and those above it that are missing, for its owner only.
+pub fn private_dir(path: &std::path::Path) -> Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path).with_context(|| format!("creating {}", path.display()))
+}
+
+/// Creates the data directory, and closes one that others can look into: an
+/// earlier version, or the plugin's launcher, made it like any other directory.
+pub fn private_home() -> Result<()> {
+    let dir = home();
+    private_dir(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&dir)?.permissions().mode();
+        if mode & 0o077 != 0
+            && let Err(e) = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+        {
+            eprintln!("warning: other users of this machine may be able to read {}: {e}", dir.display());
+        }
+    }
+    Ok(())
+}
+
+/// Opens a file to add to it; a new one can be read by its owner only.
+pub fn append_private(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
 /// Writes a file only its owner can read, from the first byte on.
 pub fn write_private(path: &std::path::Path, content: &str) -> Result<()> {
     use std::io::Write;
@@ -110,7 +152,7 @@ impl State {
     }
 
     pub fn save(&self) -> Result<()> {
-        std::fs::create_dir_all(home())?;
+        private_home()?;
         let p = Self::path();
         let tmp = p.with_extension("json.tmp");
         write_private(&tmp, &serde_json::to_string_pretty(self)?)?;
@@ -124,5 +166,25 @@ impl State {
 
     pub fn network(&self, id: &str) -> Option<&Network> {
         self.networks.iter().find(|n| n.id == id)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::testing::Home;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn nobody_else_gets_into_the_data_directory() {
+        let home = Home::new();
+        std::fs::set_permissions(&home.0, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mode = |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        State::default().save().unwrap();
+        assert_eq!((mode(&home.0), mode(&State::path())), (0o700, 0o600));
+        private_dir(&home.0.join("rooms/aa11")).unwrap();
+        assert_eq!((mode(&home.0.join("rooms")), mode(&home.0.join("rooms/aa11"))), (0o700, 0o700));
+        append_private(&home.0.join("events.log")).unwrap();
+        assert_eq!(mode(&home.0.join("events.log")), 0o600);
     }
 }

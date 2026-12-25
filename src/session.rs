@@ -15,7 +15,7 @@ use tokio::sync::watch;
 
 use crate::harness::{self, Profile};
 use crate::proto::{self, Capacity};
-use crate::state::home;
+use crate::state::{append_private, home, private_dir};
 
 const TURN_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
@@ -532,7 +532,7 @@ impl Acp {
 fn trace(direction: &str, line: &str) {
     use std::io::Write;
     let Some(path) = std::env::var_os("AGORA_ACP_TRACE") else { return };
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+    if let Ok(mut f) = append_private(path.as_ref()) {
         let _ = writeln!(f, "{direction} {line}");
     }
 }
@@ -749,7 +749,7 @@ fn never() -> watch::Receiver<bool> {
 /// anything. Uses real sessions.
 pub async fn bench(harness: Option<&str>) -> Result<String> {
     let dir = home().join("bench");
-    std::fs::create_dir_all(&dir)?;
+    private_dir(&dir)?;
     let (name, profile) = harness::resolve(harness)?;
     let mut out = String::from("Input tokens of one turn that only says one word, measured on this machine:\n\n");
     if profile.kind == "claude" && !profile.other_backend() {
@@ -790,7 +790,7 @@ pub async fn bench(harness: Option<&str>) -> Result<String> {
 /// output goes to the terminal.
 pub async fn try_out(harness: Option<&str>) -> Result<String> {
     let dir = home().join("bench");
-    std::fs::create_dir_all(&dir)?;
+    private_dir(&dir)?;
     let (name, profile) = harness::resolve(harness)?;
     let started = std::time::Instant::now();
     let mut s = Session::open(Some(&name), &dir, "test", "nobody", "talk", None, never(), Stdio::inherit())?;

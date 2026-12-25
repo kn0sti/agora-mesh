@@ -15,7 +15,7 @@ use crate::daemon::Shared;
 use crate::project::{self, Branch};
 use crate::proto::{self, KINDS, Member, Msg, Participant};
 use crate::session::{Session, is_limit};
-use crate::state::home;
+use crate::state::{append_private, home, private_dir, write_private};
 use crate::text;
 
 const TURN_TIMEOUT: Duration = Duration::from_secs(15 * 60);
@@ -188,7 +188,7 @@ pub fn room_dir(room_id: &str) -> PathBuf {
 
 fn append(dir: &Path, file: &str, text: &str) {
     use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(file)) {
+    if let Ok(mut f) = append_private(&dir.join(file)) {
         let _ = writeln!(f, "{text}");
     }
 }
@@ -293,7 +293,7 @@ fn write_stats(
         v["all_peers_tokens"] = total.into();
         v["peers"] = peers.into();
     }
-    let _ = std::fs::write(dir.join("stats.json"), v.to_string());
+    let _ = write_private(&dir.join("stats.json"), &v.to_string());
 }
 
 // ------------------------------------------------------------------- opener
@@ -395,7 +395,7 @@ pub async fn run_opener(
     let me = Participant { id: shared.me.clone(), name: shared.state.lock().unwrap().name.clone() };
     let joiners: Vec<Participant> = joiners.iter().map(|m| Participant { id: m.id.clone(), name: m.name.clone() }).collect();
     let dir = room_dir(&room_id);
-    std::fs::create_dir_all(&dir)?;
+    private_dir(&dir)?;
     append(&dir, "log.md", &format!("# Room {room_id}\n\nTopic: {topic}\n"));
     // Who took part: only these peers may ask for the result later.
     for j in &joiners {
@@ -498,7 +498,7 @@ pub async fn run_opener(
     }
     let stats = room.session.stats();
     append(&room.dir, "log.md", &format!("\n---\nClosed: {reason}. This peer: {stats}."));
-    std::fs::write(room.dir.join("result.md"), &result)?;
+    write_private(&room.dir.join("result.md"), &result)?;
     let total = room.total_tokens();
     let peers: serde_json::Map<String, serde_json::Value> = room.joiners.iter().map(|j| (j.name.clone(), room.joiner_tokens.get(&j.id).copied().unwrap_or(0).into())).collect();
     write_stats(&room.dir, &room.room_id, &topic, "opened", &reason, room.log.len(), &room.session, Some((total, peers)), started.elapsed());
@@ -511,7 +511,7 @@ pub async fn run_opener(
         )
     })?;
     // What `agora wait` prints when it is asked after the room has closed.
-    std::fs::write(room.dir.join("closing.md"), &closing)?;
+    write_private(&room.dir.join("closing.md"), &closing)?;
     Ok(closing)
 }
 
@@ -1327,7 +1327,7 @@ pub async fn run_ask(
     let me = Participant { id: shared.me.clone(), name: shared.state.lock().unwrap().name.clone() };
     let other = Participant { id: peer.id.clone(), name: peer.name.clone() };
     let dir = room_dir(&room_id);
-    std::fs::create_dir_all(&dir)?;
+    private_dir(&dir)?;
     append(&dir, "log.md", &format!("# Question {room_id} to {}\n\n{question}\n", other.name));
     let invite = Msg::RoomInvite {
         room_id: room_id.clone(),
@@ -1371,8 +1371,8 @@ pub async fn run_ask(
                 }
                 let did = if mode == "task" { "reported back after" } else { "answered in" };
                 let closing = format!("{text}\n\n[{} {did} {}s using {tokens} tokens; none were used on this machine]", other.name, started.elapsed().as_secs());
-                std::fs::write(dir.join("result.md"), &text)?;
-                std::fs::write(dir.join("closing.md"), &closing)?;
+                write_private(&dir.join("result.md"), &text)?;
+                write_private(&dir.join("closing.md"), &closing)?;
                 return Ok(closing);
             }
             Some(RoomEvent::Panic) | None => bail!("stopped"),
@@ -1422,7 +1422,7 @@ pub async fn run_joiner(shared: Arc<Shared>, mut invite: Invite, mut rx: mpsc::R
     let me = shared.me.clone();
     let my_name = shared.state.lock().unwrap().name.clone();
     let dir = room_dir(&invite.room_id);
-    std::fs::create_dir_all(&dir)?;
+    private_dir(&dir)?;
     append(&dir, "log.md", &format!("# Room {}\n\nTopic: {}\n", invite.room_id, invite.topic));
     let others = invite.participants.iter().filter(|p| p.id != me).map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ");
     // Work in the local clone of the room's project if this machine has one.
@@ -1512,7 +1512,7 @@ This answer needs no kind on the first line.{project_note}\n\nQuestion: {}",
             Err(e) => ("BLOCKED".to_string(), format!("the session failed: {e}")),
         };
         append(&dir, "log.md", &format!("[{my_name} · {kind}]\n{text}\n"));
-        std::fs::write(dir.join("result.md"), &text)?;
+        write_private(&dir.join("result.md"), &text)?;
         shared.send_to(&invite.from, Msg::Say { room_id: invite.room_id.clone(), kind, text, tokens: session.tokens(), extra_turns: 0, package: None, n: 1 });
         write_stats(&dir, &invite.room_id, &invite.topic, "answered", "answered", 1, &session, None, started.elapsed());
         return Ok(());
@@ -1726,7 +1726,7 @@ This answer needs no kind on the first line.{project_note}\n\nQuestion: {}",
                 shared.send_to(&invite.from, m);
             }
             Some(RoomEvent::Remote(p, Msg::RoomClose { reason, result, .. })) if p == invite.from => {
-                std::fs::write(dir.join("result.md"), text::clean(&result))?;
+                write_private(&dir.join("result.md"), &text::clean(&result))?;
                 break Ok(text::one_line(&reason, 200));
             }
             Some(RoomEvent::Human(text, extra_turns)) => {

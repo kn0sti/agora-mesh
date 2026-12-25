@@ -21,6 +21,13 @@ field() { python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))[sy
 
 a setup --name Mac >/dev/null; b setup --name Heimserver >/dev/null
 
+# Files. The directory was open to others before, as an earlier version left it.
+chmod 755 "$T/a"
+a status >/dev/null
+mode() { ls -ld "$1" | cut -c1-10; }
+check "the data directory is closed to other users" '[ "$(mode "$T/a")" = drwx------ ]'
+a stop >/dev/null
+
 # The control port. Every user of this machine can connect to it.
 (ulimit -n 128; a status >/dev/null)
 PID="$(field "$T/a" pid)"
