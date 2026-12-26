@@ -318,7 +318,7 @@ pub fn mirror_dir(mirror: &str, network: &str) -> PathBuf {
 /// nobody sees, and any space between two words the same, a line break too.
 fn plain(text: &str) -> String {
     let mut out = String::new();
-    for c in text::clean(text).to_lowercase().chars() {
+    for c in text::seen(text).to_lowercase().chars() {
         if !c.is_whitespace() {
             out.push(c);
         } else if !out.ends_with(' ') {
@@ -453,7 +453,7 @@ mod tests {
         assert_eq!(blocked(&list, "nothing here"), None);
         // Of several words, also over the end of a line.
         let list = vec!["Zorvex Rohrbau".to_string(), " ag ".to_string()];
-        for text in ["zorvex\nrohrbau", "Zorvex \t Rohrbau", "Zorvex\r\n  Rohrbau", "Zor\u{200b}vex Rohrbau"] {
+        for text in ["zorvex\nrohrbau", "Zorvex \t Rohrbau", "Zorvex\r\n  Rohrbau", "Zor\u{200b}vex Rohrbau", "Zor\u{200d}vex Rohr\u{ad}bau", "Zorvex\u{fe0f}\u{a0}Rohrbau"] {
             assert_eq!(blocked(&list, text), Some("Zorvex Rohrbau"), "{text:?}");
         }
         // A term with a space around it is a word of its own.
