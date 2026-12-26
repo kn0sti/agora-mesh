@@ -10,12 +10,13 @@ T="$(mktemp -d)"
 export AGORA_CLAUDE="$HERE/fake-claude.sh"
 a() { AGORA_HOME="$T/a" "$BIN" "$@"; }
 b() { AGORA_HOME="$T/b" "$BIN" "$@"; }
+c() { AGORA_HOME="$T/c" "$BIN" "$@"; }
 fail=0
 check() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; fail=1; fi; }
 # Reconnecting gets 90 s: a dial that fails takes 30 s, and the next one starts 10 s later.
 wait_for() { for _ in $(seq 1 "$1"); do eval "$2" && return 0; sleep 1; done; return 1; }
 helper=
-cleanup() { [ -n "$helper" ] && kill "$helper" 2>/dev/null; a stop >/dev/null 2>&1; b stop >/dev/null 2>&1; rm -rf "$T"; }
+cleanup() { [ -n "$helper" ] && kill "$helper" 2>/dev/null; a stop >/dev/null 2>&1; b stop >/dev/null 2>&1; c stop >/dev/null 2>&1; for m in server mini tablet; do [ -d "$T/$m" ] && AGORA_HOME="$T/$m" "$BIN" stop >/dev/null 2>&1; done; rm -rf "$T"; }
 trap cleanup EXIT
 field() { python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$1/daemon.json" "$2"; }
 
@@ -52,6 +53,16 @@ check "and it answers again once they are gone" 'wait_for 15 "a status | grep -q
 
 kill -TERM "$PID"
 check "a daemon that is told to end leaves no file behind" 'wait_for 10 "[ ! -f \"$T/a/daemon.json\" ]"'
+# With nohup it goes on when its terminal is closed, without it it ends.
+(export AGORA_HOME="$T/a"; exec nohup "$BIN" daemon) >/dev/null 2>&1 &
+helper=$!
+wait_for 10 '[ "$(field "$T/a" pid 2>/dev/null)" = "$helper" ]'
+kill -HUP "$helper"; sleep 2
+check "a daemon that was started with nohup goes on after a hangup" 'kill -0 "$helper" 2>/dev/null && a status | grep -q "peer .Mac."'
+a stop >/dev/null; wait "$helper" 2>/dev/null; helper=
+a status >/dev/null
+kill -HUP "$(field "$T/a" pid)"
+check "another one ends and leaves no file behind" 'wait_for 10 "[ ! -f \"$T/a/daemon.json\" ]"'
 a status >/dev/null
 PID="$(field "$T/a" pid)"; PORT="$(field "$T/a" port)"; TOKEN="$(field "$T/a" token)"
 kill -KILL "$PID"
@@ -95,8 +106,17 @@ wait_for 20 'b rooms | grep -q "waits for your go"'
 b cancel "$(b rooms | sed -n 's/^room \([a-z0-9]*\) .*/\1/p')" >/dev/null
 wait "$job"
 check "a task that is refused is not started, and the peer is told" 'grep -q "a human on Heimserver refused the task" "$T/refused" && [ "$(grep -c . "$T/b/fake-args.log")" = 1 ]'
+a delegate "Tidy the notes" --with Heimserver --project none > "$T/stopped" 2>&1 & job=$!
+wait_for 20 'b rooms | grep -q "waits for your go"'
+ROOM="$(b rooms | sed -n 's/^room \([a-z0-9]*\) .*/\1/p')"
+a panic >/dev/null; wait "$job"
+check "a task that its sender stopped waits no more and cannot be started" 'wait_for 10 "! b rooms | grep -q \"waits for your go\"" && ! b go "$ROOM" >/dev/null 2>&1 && [ "$(grep -c . "$T/b/fake-args.log")" = 1 ]'
+for n in 1 2; do a delegate "Task $n" --with Heimserver --project none >/dev/null 2>&1 & done
+check "two tasks wait at once" 'wait_for 20 "[ \"\$(b rooms | grep -c \"waits for your go\")\" = 2 ]"'
 a ask "What is the deadline?" --with Heimserver --project none > "$T/question" 2>&1
 check "a question of such a peer is answered by a session that only reads" 'grep -q "The deadline is Friday" "$T/question" && tail -1 "$T/b/fake-args.log" | grep -q -- "--tools Read,Grep,Glob"'
+a panic >/dev/null
+check "and it is answered while tasks wait, which are gone after that" 'wait_for 10 "! b rooms | grep -q \"waits for your go\""'
 
 # An invitation is accepted with the rights of now.
 b trust Mac --level 1 --work auto >/dev/null
@@ -112,12 +132,51 @@ mkdir -p "$T/repo"
 git -C "$T/repo" init -q && git -C "$T/repo" remote add origin https://example.org/zorvex/shop.git
 a block add "Zorvex" >/dev/null
 check "a project whose address has a blocked term is not named to a peer" '(cd "$T/repo" && a ask "What is the deadline?" --with Heimserver 2>&1) | grep -q "not sent: the address of this project.*--project none"'
+b trust Mac --level 2 --rights full >/dev/null
+git -C "$T/repo" -c user.name=t -c user.email=t@example.org commit -q --allow-empty -m "Start"
+echo "line" > "$T/repo/notes.txt" && git -C "$T/repo" add notes.txt && git -C "$T/repo" -c user.name=t -c user.email=t@example.org commit -q -m "Notes"
+echo "changed line" > "$T/repo/notes.txt"
+(cd "$T/repo" && a review --with Heimserver --base HEAD) > "$T/review" 2>&1
+check "neither is it by a review" 'grep -q "not sent: the address of this project" "$T/review"'
+(cd "$T/repo" && a review --with Heimserver --base HEAD --project none) > "$T/review" 2>&1
+check "a review without the project is possible" 'grep -q "saw the diff" "$T/review" && ! grep -q "You have your own clone" "$T/b/fake-turns.log" && ! grep -qi zorvex "$T/b/fake-turns.log"'
+
+# A command of a later version says that the daemon is an earlier one, which it takes from its file.
+c setup --name Laptop >/dev/null
+c status > "$T/current" 2>&1
+sed -i.bak 's/"proves":true,"version":"[^"]*"/"proves":false/' "$T/c/daemon.json"
+c status > "$T/older" 2>&1
+check "a command notices a daemon of an earlier version" 'grep -q "The running daemon is older" "$T/older" && ! grep -q "is older" "$T/current" && grep -q "peer .Laptop." "$T/older"'
+check "and does not leave the words to one that would not compare them" 'c approve Mac --words "one two" 2>&1 | grep -q "this daemon does not check the words"'
+c stop >/dev/null
+
+# Three other machines. A revocation by one that has limited rights elsewhere does not count there.
+at() { local home="$T/$1"; shift; AGORA_HOME="$home" "$BIN" "$@"; }
+at server setup --name Server >/dev/null; at mini setup --name Mini >/dev/null; at tablet setup --name Tablet >/dev/null
+TICKET="$(at server open | grep -o 'agora1[a-z0-9]*')"
+for m in Mini Tablet; do
+  at "$(echo $m | tr MT mt)" join "$TICKET" >/dev/null
+  wait_for 30 "at server status | grep -q 'join request: .$m.'"
+  at server approve "$m" >/dev/null
+done
+wait_for 60 'at mini status | grep -q "Tablet *online" && at tablet status | grep -q "Server *online"'
+at server trust Mini --rights read >/dev/null
+check "a revocation says where it does not count" 'at mini revoke Tablet | grep -q "limited rights"'
+check "there a human is told, and the peer stays" 'wait_for 20 "at server events | grep -q \"Tablet. is no member for .Mini\"" && at server status | grep -q Tablet'
+check "the peer itself is out of the network" 'wait_for 20 "at tablet status | grep -q \"no networks\""'
+at tablet join "$TICKET" >/dev/null
+check "and gets back in where it is still a member, without waiting for old links" 'wait_for 20 "at tablet status | grep -q \"Server *online\""'
+at server revoke Tablet >/dev/null
+wait_for 20 'at tablet status | grep -q "no networks"'
+at tablet join "$TICKET" >/dev/null
+check "once it is revoked there too, it has to be approved again" 'wait_for 30 "at server status | grep -q \"join request: .Tablet.\"" && at tablet status | grep -q "waiting for approval"'
 
 if [ "$fail" = 0 ]; then
   echo "ALL PASSED"
 else
-  for f in heard task refused question limited accept; do echo "--- $f"; cat "$T/$f" 2>/dev/null; done
+  for f in heard task refused stopped question limited accept review older; do echo "--- $f"; cat "$T/$f" 2>/dev/null; done
   echo "--- daemon log a"; tail -15 "$T/a/daemon.log"
   echo "--- daemon log b"; tail -15 "$T/b/daemon.log"
+  for m in server mini tablet; do echo "--- daemon log $m"; tail -15 "$T/$m/daemon.log" 2>/dev/null; done
 fi
 exit "$fail"

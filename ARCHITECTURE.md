@@ -23,7 +23,7 @@ This document describes agora-mesh as it is built. What is planned but missing i
 
 One Rust binary is both daemon and command. Source: `src/main.rs` (command), `daemon.rs` (links, control socket, commands), `room.rs` (rooms), `session.rs` (sessions, for both kinds of program), `harness.rs` (profiles and presets), `proto.rs` (messages), `memory.rs` (shared memory), `project.rs` (git remotes), `state.rs` (persistent state).
 
-**Command and daemon.** Every user of a machine can connect to the daemon's port, and can listen on it when the daemon is gone. So each connection begins with both sides showing that they know the token in `daemon.json`, which only the user can read: each sends a random number and gets it back in a keyed hash. The token itself is not sent, and a command that finds another program on the port tells it nothing and starts its own daemon. Commands and daemons before 0.6.2 send the token instead. The daemon still takes that from such a command, and a command does it for such a daemon only while the process named in `daemon.json` runs. At most 32 connections can be open that have not shown who they are, for ten seconds each. Another user can therefore make a command wait, and nothing more.
+**Command and daemon.** Every user of a machine can connect to the daemon's port, and can listen on it when the daemon is gone. So each connection begins with both sides showing that they know the token in `daemon.json`, which only the user can read: each sends a random number and gets it back in a keyed hash. The token itself is not sent, and a command that finds another program on the port tells it nothing and starts its own daemon. Commands and daemons before 0.6.2 send the token instead. The daemon still takes that from such a command, and a command does it for such a daemon only while the process named in `daemon.json` runs. That file also names the daemon's version: a command that is newer says so on every call, because the rules of the older daemon hold until `agora stop`, and it leaves `agora approve --words` to no daemon that would not compare the words. At most 32 connections can be open that have not shown who they are, for ten seconds each. Another user can therefore make a command wait, and nothing more.
 
 ### Files
 
@@ -32,7 +32,7 @@ Everything lives under `~/.agora/` (`AGORA_HOME` names another directory, which 
 | Path | Content |
 |---|---|
 | `state.json` | peer name, secret key, networks and their peers, former peers and their settings, registered projects, block list, settings |
-| `daemon.json`, `daemon.log` | port and token of the running daemon; its log |
+| `daemon.json`, `daemon.log` | port, token and version of the running daemon; its log |
 | `harness.toml` | this machine's harness profiles and which one is the default (section 5) |
 | `events.log` | one line per event (section 8) |
 | `rooms/<id>/` | `log.md`, `result.md`, `closing.md`, `stats.json`, `timeline.tsv`, `members` of one room; removed 30 days after the last change |
@@ -72,7 +72,7 @@ How it is used:
 - One QUIC connection per pair of peers, with one bidirectional stream. Every message is a CBOR value with a four-byte length prefix, at most 1 MiB, and at most 16 KiB from a peer that is not approved.
 - Of two peers that know each other, the one with the smaller ID dials. A peer that is joining dials the peer whose network ID it was given.
 - Each side sends a heartbeat every 15 s and drops a link that has been silent for 45 s, or on which a message could not be written for two minutes. Missing links are dialled again every 10 s.
-- A peer that connects has 20 s for the handshake and its `PEER_HELLO`. 256 peers can be at that point at once.
+- A peer that connects has 20 s for the handshake and its `PEER_HELLO`. 256 peers can be at that point at once. `agora status` says how many connections and join requests found no place.
 - `agora status` and `agora peers` show whether a peer is reached directly or through a relay, and the round-trip time.
 
 Between a Mac and a Linux machine in one local network the link was direct with 11 to 21 ms round trip. Traversal of a real NAT between two networks has not been tested.
@@ -87,29 +87,32 @@ Between a Mac and a Linux machine in one local network the link was direct with 
 - A name shown for a join request stays with the peer that used it, also when that peer disconnects; another one that wants the name gets it with the start of its ID. `agora approve <name> --words "<words>"` approves the request only if it has these words. 32 requests can wait at once.
 - The approving peer sends the member list; every member learns of the new one, and the members connect to each other.
 - A network is permanent. `agora revoke <name>` removes a peer from every network it shares with this machine: it is told, drops the network, and has to be approved again to return. Rooms that peer opened on this machine are stopped, and its invitations are gone.
+- A machine that is taken out of a network closes its links to the members it shares no other network with, so that it can ask to join again at once.
 
 ### The member list
 
-The list carries a version that goes up with every approval and revocation. When two members connect, the list with the higher version replaces the other, so a peer that was away learns of members that joined or left. Two different lists with the same version come from changes made at the same time; the peer with the smaller ID puts them together and sends the result to everyone. A version more than 1000 ahead of ours is refused. `src/members.rs` holds these rules.
+The list carries a version that goes up with every approval and revocation. When two members connect, the list with the higher version replaces the other, so a peer that was away learns of members that joined or left. Two different lists with the same version come from changes made at the same time; the peer with the smaller ID puts them together and sends the result to everyone. A network has at most 500 members. `src/members.rs` holds these rules.
+
+The version is a number another machine sends, so it only counts within bounds. The list of a peer with limited rights never moves ours; the next change made here counts past it, by 1000 at most, and that is all. A list from a member with full rights is used however far it has counted, because the member may be an honest one whose version somebody else has pushed up, and a list that was refused could be the one with a revocation. It moves our version by 2^24 at most, so nobody can use up the numbers. An event tells of a list that counts further than these bounds.
 
 Any member can approve and revoke, and its list is taken over by the others. Some things are decided on each machine and no list changes them:
 
-- **A revocation.** A peer that was revoked on this machine stays out until this machine approves it again. If another member still has it, or has approved it again, this machine sends its own list to everyone, and there it is gone as well. `agora approve <name>` on the machine that revoked it lifts the revocation, also when the peer joined through another member.
-- **Names.** A peer keeps the name this machine knows it by. A new one whose name is taken, or is this machine's, gets it with the start of its ID, so a name in a command means one peer.
-- **Limits.** Level, rights and `--work` are never sent and never taken from a list. A peer that left and returns has the ones it had.
-- **What a limited peer may change.** The list of a peer with the rights `read` or `talk` here adds members, and takes nobody out. If it no longer has this machine, only the link to that peer ends.
+- **A revocation.** A peer that was revoked on this machine stays out until this machine approves it again, in every network. If another member still has it, or has approved it again, this machine sends its own list to everyone, and there it is gone as well. `agora approve <name>` on the machine that revoked it lifts the revocation, also when the peer joined through another member. A machine that was taken out of a network and joins it again keeps its revocations, except the one of the peer it joins through; `agora join` names those that stay out.
+- **Names.** A peer keeps the name this machine knows it by. A new one whose name is taken, or is this machine's, gets it with the start of its ID, so a name in a command means one peer. That is decided when the peer becomes a member: if somebody else has got the name since it asked, `agora approve` says which one it has now.
+- **Limits.** Level, rights and `--work` are never sent and never taken from a list. They belong to the peer, so they are the same in every network it shares with this machine. A peer that left and returns has the rights and `--work` it had, or lower ones if somebody here has lower ones by now, and starts at level 1.
+- **What a limited peer may change.** The list of a peer with the rights `read` or `talk` here adds members, up to 50 in the network, and takes nobody out. If it no longer has this machine, only the link to that peer ends. If it no longer has another member, it may have revoked it: that changes nothing here, an event tells a human once, and `agora revoke` on this machine does it here as well.
 
 `agora events` tells which peer's list added or removed whom.
 
 **What a peer may do before it is approved:** ask to join, nothing else. Member lists, room messages and memory entries are processed only on a link that belongs to an approved member of that network.
 
-**What comes from a peer is checked before it is used.** A network ID is handed over by someone else: the network's name in it must be plain hex before it is stored or becomes a directory name. Room ids must be alphanumeric. A peer's name for itself is reduced to letters, digits, `-`, `_` and `.`. The branch of a package must be one of the room, `agora/<room>/<name>`, before git is run with it; a package with another one is reported as blocked. No other string from a peer reaches a git argument, and none a shell.
+**What comes from a peer is checked before it is used.** An invitation is for a room, a question or a task; one for anything else is declined, because nothing could be said about what it may do. A network ID is handed over by someone else: the network's name in it must be plain hex before it is stored or becomes a directory name. Room ids must be alphanumeric. A peer's name for itself is reduced to letters, digits, `-`, `_` and `.`. The branch of a package must be one of the room, `agora/<room>/<name>`, before git is run with it; a package with another one is reported as blocked. No other string from a peer reaches a git argument, and none a shell.
 
-**What comes from a peer is shown as what it is.** Control characters and characters nobody sees are taken out of every text before a terminal, a file or a session gets it. A line in a message that looks like the head of another message gets `| ` in front (section 5, "Sessions"). Invitations and rooms show a peer under the name this machine knows it by, not the one the invitation gives.
+**What comes from a peer is shown as what it is.** Control characters and characters nobody sees are taken out of every text before a terminal, a file or a session gets it. A line in a message that looks like the head of another message gets `| ` in front (section 5, "Sessions"), also when a character that leaves no mark on the screen is in it. Such characters stay in the text where scripts and emoji need them, and count for nothing where text is compared: here and in the block list. Invitations and rooms show a peer under the name this machine knows it by, not the one the invitation gives. A split of the work goes by names, so a joiner's daemon puts the opener's names for the peers into a `SPLIT_WORK` it sends, and its own into one it gets.
 
 ### Level and rights
 
-Each machine decides for every peer what that peer may do here, with `agora approve --level --rights` or later `agora trust <name> --level --rights`. A member list received from another peer never changes these. A peer learned from a member list starts at level 1 with the lowest rights that any member of the network has here, which is `full` as long as this machine limits nobody: any of them can have brought it in.
+Each machine decides for every peer what that peer may do here, with `agora approve --level --rights` or later `agora trust <name> --level --rights`. A member list received from another peer never changes these. A peer learned from a member list starts at level 1 with the lowest rights that any member of the network has here, or had when it left or was revoked. That is `full` as long as this machine limits nobody. Any of them can have brought it in, and a limited peer could otherwise come back as somebody else.
 
 | Setting | Values | Effect |
 |---|---|---|
@@ -133,7 +136,7 @@ Every participating machine keeps the room's log under `rooms/<id>/log.md`.
 
 ### Lifecycle
 
-1. **Invite.** `agora discuss "<topic>" [--with a,b]` sends `ROOM_INVITE` to the named peers, or to all that are online. A machine takes part in at most two rooms at once. The opener repeats the invitation every 10 s until a peer has joined, and gives up after 120 s.
+1. **Invite.** `agora discuss "<topic>" [--with a,b]` sends `ROOM_INVITE` to the named peers, or to all that are online. A machine takes part in at most two rooms at once; a task that waits for a human's go is none yet. The opener repeats the invitation every 10 s until a peer has joined, and gives up after 120 s.
 2. **Briefing.** The opener's session writes a briefing (`BRIEF`). Each joiner answers once with what it knows and what it lacks (`KNOWN_MISSING`). The opener fills the gaps (`ANSWER`). None of this counts against the budget.
 3. **Discussion.** The joiners speak in the order they were invited, then the opener, and so on. The next speaker is always the next peer after the last speaker that still has turns. Default budget: 6 turns per peer (`--turns`).
 
@@ -254,8 +257,8 @@ Agents count differently in `usage`: OpenCode and Codex report the tokens of the
 
 **A go before the work.** Two switches put a human between the agreement and the work. Neither is on by default.
 
-- *On the opener's machine:* a room opened with `agora discuss --approve` pauses once a split is agreed. `agora discuss` returns the split, each package with its peer and branch, and the proposal in full, because that is what the sessions work by. The room publishes `HOLD`. `agora go <room>` starts the work phase. `agora say <room> "<text>"` is published as a human's message instead: every peer gets at least one more turn, the earlier answers no longer count, and the room waits again when the peers have agreed again. `agora cancel <room>` closes the room with what was agreed as its result and no work. Without any of these the room closes the same way after an hour.
-- *On a machine that receives a package:* with `agora trust <name> --work ask`, a `WORK` message from a room that peer opened is held. `agora rooms` shows the package with everything the session will be told about it, an event `work-waiting` is written, and `agora go <room>` on that machine lets its session build it. A go is for the package that is shown: no other one takes its place before it is decided, and a second one waits behind it. `agora cancel <room>` reports the package as blocked, "a human on <name> refused the package". A task (`agora delegate`) waits in the same way, before any session starts, for up to 55 minutes; the peer that sent it is not told that it waits. The machine tells the room (`HOLD`), so the log on every machine shows where the package waits. The opener waits for the report as for any package, up to the time a package may take.
+- *On the opener's machine:* a room opened with `agora discuss --approve` pauses once a split is agreed. `agora discuss` returns the split, each package with its peer and branch, and the proposal in full, because that is what the sessions work by. The room publishes `HOLD`. `agora go <room>` starts the work phase and prints the split it started. `agora say <room> "<text>"` is published as a human's message instead: every peer gets at least one more turn, the earlier answers no longer count, and the room waits again when the peers have agreed again. `agora cancel <room>` closes the room with what was agreed as its result and no work. Without any of these the room closes the same way after an hour.
+- *On a machine that receives a package:* with `agora trust <name> --work ask`, a `WORK` message from a room that peer opened is held. `agora rooms` shows the package with everything the session will be told about it: the plan, what is known about its state after a handover, and what was said before this machine joined. That is put together when the human is asked, and the session, one of its own, gets exactly this. An event `work-waiting` is written, and `agora go <room>` on that machine lets the session build it. A go is for the package that is shown: no other one takes its place before it is decided, and a second one waits behind it. `agora cancel <room>` reports the package as blocked, "a human on <name> refused the package". A task (`agora delegate`) waits in the same way, before any session starts, for up to 55 minutes; the peer that sent it is not told that it waits. It waits no longer than that peer does: when the command there ends without an answer, by `agora panic` or because the time is up, or when its daemon has restarted, the task is gone here. Up to eight tasks of one peer can wait. The machine tells the room (`HOLD`), so the log on every machine shows where the package waits. The opener waits for the report as for any package, up to the time a package may take.
 
 Before the go, a machine with one of these switches starts only sessions that read, and none of its files change: the opener's with `--approve`, the receiving one with `--work ask`. With `--approve` no package is started on any other machine either. A discussion session with full rights there could still change files on its own. Claude Code's `auto` mode and the rules of the room hold it back, and a harness without such a check only reads while a room discusses (section 5); `--work ask` on that machine rules it out.
 
@@ -320,7 +323,7 @@ The author shown for an entry is the name this machine knows that peer by, not w
 
 **Room results.** When a room opened here closes with a result, the result is saved as `Room <id>: <topic>` with importance normal (`agora discuss --remember high|normal|low|none`).
 
-**Block list.** `agora block add <term>` names text that must never leave this machine. It is matched word for word, without regard to case or to how much space or which line break is between two words.
+**Block list.** `agora block add <term>` names text that must never leave this machine. It is matched word for word, without regard to case, to how much space or which line break is between two words, or to characters that leave no mark on the screen.
 
 - *Memory:* `agora remember` and room results that contain a term are refused.
 - *What a human sends:* `agora ask`, `agora delegate`, `agora review` (the diff is part of the question), the topic of `agora discuss` and `agora say` are refused with the term named.
@@ -410,7 +413,7 @@ Sessions that load a large `CLAUDE.md` and memory, or read files during a turn, 
 | A lifetime for networks | networks are permanent until a peer is revoked |
 | A log of what remote peers triggered | room logs and `daemon.log` exist; there is no separate audit log |
 | A protocol version, and signatures on room messages | peers must run compatible versions; room messages rely on the authenticated link, so a joiner takes the opener's word for what the others said |
-| Signed changes to the member list | a list is taken from a member with full rights as a whole; who approved or revoked whom is not recorded in it |
+| Signed changes to the member list | a list is taken from a member with full rights as a whole; who approved or revoked whom is not recorded in it. Two honest members whose versions a third one with full rights has driven far apart can miss each other's approvals until it is revoked |
 | Replication that sends only what the other side lacks | everything is sent when a link comes up, which is fine for a few hundred short entries |
 | Profiles for one's own and other people's machines | level and rights are set per peer by hand |
 | Adapters of their own for Codex and Pi | both offer more than the Agent Client Protocol carries: Codex a real usage-limit signal, Pi the smallest start; see [docs/design/other-harnesses.md](docs/design/other-harnesses.md) |

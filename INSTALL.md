@@ -27,4 +27,4 @@ Installing the plugin adds the `agora` command, a skill, a hook that starts the 
 
 ## Updating
 
-`claude plugin update agora-mesh@agora-mesh`, then `agora stop` once in a new session: a daemon that already runs stays on the old version until it is stopped, and the next `agora` command starts the new one. `agora stop` also ends every session a room is running on this machine, so ask the user first if there are any. Networks, peers and memory stay. Versions 0.6.1 and 0.6.2 work together, so machines can be updated one after the other; what 0.6.2 protects holds on a machine only once it is updated.
+`claude plugin update agora-mesh@agora-mesh`, then `agora stop` once in a new session: a daemon that already runs stays on the old version until it is stopped, and the next `agora` command starts the new one. Until then every command says that the daemon is older. `agora stop` also ends every session a room is running on this machine, so ask the user first if there are any. Networks, peers and memory stay. Versions 0.6.1 and 0.6.2 work together, so machines can be updated one after the other; what 0.6.2 protects holds on a machine only once it is updated.

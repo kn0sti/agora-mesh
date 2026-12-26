@@ -10,16 +10,18 @@ Connect only machines and people you trust with a shell on your computer. Connec
 | `agora trust <name> --rights talk` | this peer's sessions here get no tools |
 | `agora trust <name> --work ask` | a work package from a room this peer opened, or a task it delegates, waits for your `agora go` before a session starts on it; its questions and discussions only read |
 | `agora discuss … --approve` | a room you open waits for your go once the peers agreed on a split |
-| `agora revoke <name>` | remove a peer; it stays out until you approve it again on this machine |
+| `agora revoke <name>` | remove a peer; it stays out until you approve it again on this machine. The other members take that over, except those that give this machine limited rights: revoke it there as well |
 | `agora panic` | stop every room and its session on this machine |
 
-**A go before the work.** By default a room that agreed on a split starts working at once, and a package that lands on your machine is built on arrival. Two switches put a human in between: `agora discuss --approve` on the machine that opens a room, and `agora trust <name> --work ask` on a machine that receives work from that peer. Until the go, nothing is changed on the machine with the switch: the sessions it starts for that room or that peer only read. `agora rooms` shows what you decide about, with all that the session will be told.
+**A go before the work.** By default a room that agreed on a split starts working at once, and a package that lands on your machine is built on arrival. Two switches put a human in between: `agora discuss --approve` on the machine that opens a room, and `agora trust <name> --work ask` on a machine that receives work from that peer. Until the go, nothing is changed on the machine with the switch: the sessions it starts for that room or that peer only read. `agora rooms <room>` shows what you decide about, with all that the session will be told, and the go counts for exactly that. A task that its sender no longer waits for is gone.
 
 **Before you accept an invitation**, look at it with `agora rooms`: it shows who sent it, whether it is a room, a question or a task, and the text. It is accepted with the rights the peer has at that moment, so `agora trust <name> --rights read` before `agora accept` counts.
 
-**Limits hold for a peer, not for a name.** A peer with limited rights cannot add a second identity that has more, take others out of your network, or go by the name of another one. A peer that somebody else in the network approved starts with the lowest rights you have given any member there; `agora events` tells you when that happens, and `agora trust` changes it.
+**Limits hold for a peer, not for a name.** A peer with limited rights cannot add a second identity that has more, take others out of your network, or go by the name of another one. A peer that somebody else in the network approved starts with the lowest rights you have given any member there, also one that has left or that you revoked; `agora events` tells you when that happens, and `agora trust` changes it.
 
-**When you approve a machine**, compare all eight words. Machines on 0.6.1 or older show the first four only, and four are too few to rule out somebody between the two machines: update them first. `agora approve <name> --words "<words>"` approves only the request that has these words.
+**A lost machine** has to be revoked on every machine where the one you revoke it on has limited rights. Such a machine writes an event when a limited peer no longer has somebody as a member, and changes nothing by itself. `agora status` on each machine shows who is a member there.
+
+**When you approve a machine**, compare all eight words. Machines on 0.6.1 or older show the first four only, and four are too few to rule out somebody between the two machines: update them first, and run `agora stop` on them once. `agora approve <name> --words "<words>"` approves only the request that has these words.
 
 Claude Code on Anthropic's service checks what a session does in its `auto` permission mode. Nothing does that on another model or in another agent, so such a peer only reads while a room discusses and gets its tools when the work phase starts. See [other agents and other models](other-agents.md) before you let one work.
 
