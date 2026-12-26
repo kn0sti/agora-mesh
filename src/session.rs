@@ -46,8 +46,8 @@ impl std::fmt::Display for Stop {
 /// What a room and its sessions listen to: nothing until they are stopped.
 pub type Stopped = watch::Receiver<Option<Stop>>;
 
-/// Returns when the session is told to stop.
-async fn stopped(cancel: &mut Stopped) -> Stop {
+/// Returns when a room and its sessions are told to stop.
+pub async fn stopped(cancel: &mut Stopped) -> Stop {
     match cancel.wait_for(Option::is_some).await.map(|stop| *stop) {
         Ok(Some(why)) => why,
         // Nobody can stop it any more: never return.

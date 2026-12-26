@@ -14,7 +14,7 @@ use tokio::sync::{mpsc, watch};
 use crate::daemon::Shared;
 use crate::project::{self, Branch, Found, GIT_TIMEOUT, NewCommits, Worked};
 use crate::proto::{self, KINDS, Member, Msg, Participant};
-use crate::session::{Session, Stop, Stopped, Used, is_limit};
+use crate::session::{Session, Stop, Stopped, Used, is_limit, stopped};
 use crate::state::{append_private, home, private_dir, write_private};
 use crate::text;
 
@@ -102,7 +102,12 @@ pub struct RoomHandle {
 impl RoomHandle {
     pub fn stop(&self, why: Stop) {
         // The signal stops a turn that is running; the event stops a room that is waiting.
-        let _ = self.cancel.send(Some(why));
+        // The first reason stays: after `agora panic` the other machines have to hear of that, also if `agora stop` follows.
+        self.cancel.send_if_modified(|stop| {
+            let first = stop.is_none();
+            stop.get_or_insert(why);
+            first
+        });
         let _ = self.tx.try_send(RoomEvent::Stop(why));
     }
 
@@ -729,7 +734,17 @@ pub async fn run_opener(
         None => topic.clone(),
     };
     // However the stop got through, the peers and the human are told of it in the same words.
-    let outcome = room.run(&brief_topic).await;
+    let mut cancel = room.cancel.clone();
+    let outcome = tokio::select! {
+        biased;
+        outcome = room.run(&brief_topic) => outcome,
+        // The room can wait for git then, which has 20 seconds each time, and the peers go on until they hear of the stop.
+        why = stopped(&mut cancel) => Err(anyhow!("{why}")),
+    };
+    let outcome = match outcome {
+        Ok((reason, result)) => Ok((reason, room.with_overlaps(result).await)),
+        Err(e) => Err(e),
+    };
     let stopped = if outcome.is_err() { *room.cancel.borrow() } else { None };
     let outcome = outcome.map_err(|e| match stopped {
         Some(Stop::Daemon) => anyhow!("the daemon of the machine that opened the room was stopped"),
@@ -929,13 +944,18 @@ The room is closed now and no work phase follows, because no split of work was a
             Err(e) if is_limit(&e) => self.plain_overview(),
             Err(e) => return Err(e),
         };
+        Ok((reason, result))
+    }
+
+    /// The result with what git says about files that were changed on more than one branch.
+    async fn with_overlaps(&mut self, result: String) -> String {
         if !self.has_project || self.branches.len() < 2 {
-            return Ok((reason, result));
+            return result;
         }
         let (dir, branches, earlier) = (self.work_dir.clone(), std::mem::take(&mut self.branches), std::mem::take(&mut self.earlier));
         let note = tokio::task::spawn_blocking(move || project::overlap_note(&dir, &branches, &earlier, GIT_TIMEOUT)).await;
         let note = note.unwrap_or_else(|e| format!("The branches were not compared: {e}"));
-        Ok((reason, format!("{result}\n\n{note}")))
+        format!("{result}\n\n{note}")
     }
 
     /// The last message of every peer, for when our own session cannot summarize.
@@ -2295,8 +2315,8 @@ This is incomplete. Compared as on origin, but the last report does not say that
         }
     }
 
-    /// A room in which peer 2 reports this on its package, or its work is stopped here, with
-    /// "EARLY PANIC" before a package is sent. Returns the result.
+    /// A room in which peer 2 reports this on its package, or its work is stopped here, with "EARLY PANIC"
+    /// before a package is sent, while git does not answer, and with `agora stop` right after it. Returns the result.
     async fn a_work_phase(home: &Home, kind: &str, report: &str) -> String {
         let (origin, clone) = (home.0.join("origin"), home.0.join("clone"));
         for dir in [&origin, &clone] {
@@ -2319,6 +2339,7 @@ This is incomplete. Compared as on origin, but the last report does not say that
         let (state, _states) = watch::channel(RoomState::Running);
         let (cancel, cancelled) = watch::channel(None);
         let work = WorkOptions { approve: false, minutes: 1, tokens: 0 };
+        let room = RoomHandle { topic: String::new(), role: "opened", tx: events.clone(), state: None, cancel, from: None };
         let pipe = clone.join(".git/objects/info/alternates");
         let project = Some(("example.org/shop".to_string(), clone));
         tokio::spawn(run_opener(shared.clone(), "cc33".into(), "Build it".into(), vec![mac], 3, 1_000_000, false, None, None, work, project, rx, state, cancelled));
@@ -2341,17 +2362,14 @@ This is incomplete. Compared as on origin, but the last report does not say that
                     say("CONSENSUS", "Agreed.", None);
                 }
                 Msg::Discuss { kind: said, .. } if said == "WORK" && kind == "EARLY PANIC" => {
-                    cancel.send(Some(Stop::Panic)).unwrap();
-                    let pipe = pipe.clone();
-                    let go_on = move || (std::fs::File::options().write(true).open(&pipe).unwrap(), std::fs::remove_file(&pipe).unwrap());
-                    tokio::task::spawn_blocking(go_on).await.unwrap();
+                    room.stop(Stop::Panic);
+                    room.stop(Stop::Daemon);
                 }
                 Msg::Work { package, .. } => {
                     assert_ne!(kind, "EARLY PANIC");
                     assert!(shared.takes_progress("cc33", &id(2)));
                     if let Some(why) = [("PANIC", Stop::Panic), ("STOP", Stop::Daemon)].iter().find(|(k, _)| *k == kind).map(|(_, why)| *why) {
-                        cancel.send(Some(why)).unwrap();
-                        events.try_send(RoomEvent::Stop(why)).unwrap();
+                        room.stop(why);
                     } else if kind == "LEAVES" && package == 2 {
                         events.try_send(RoomEvent::Remote(id(2), Msg::RoomDecline { room_id: "cc33".into(), reason: "gone".into() })).unwrap();
                     } else {
@@ -2361,6 +2379,11 @@ This is incomplete. Compared as on origin, but the last report does not say that
                 Msg::RoomClose { result, panic, .. } => {
                     assert!(!shared.takes_progress("cc33", &id(2)));
                     assert_eq!(panic, kind.ends_with("PANIC"));
+                    if kind == "EARLY PANIC" {
+                        // Only now git gets its answer.
+                        let go_on = move || (std::fs::File::options().write(true).open(&pipe).unwrap(), std::fs::remove_file(&pipe).unwrap());
+                        tokio::task::spawn_blocking(go_on).await.unwrap();
+                    }
                     return result;
                 }
                 _ => {}
