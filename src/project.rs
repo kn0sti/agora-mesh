@@ -84,10 +84,12 @@ pub fn locate(start: &Path) -> Found<(String, PathBuf)> {
 
 fn locate_until(start: &Path, until: Instant) -> Found<(String, PathBuf)> {
     let line = |out: &[u8]| String::from_utf8_lossy(out).trim().to_string();
+    // Git ends in the same way where no repository is, where it cannot read the one that is there, and
+    // where that has no files at this place: within `.git`, or beside a bare one that holds the worktrees.
+    let no_files = || matches!(ask(start, &["rev-parse", "--is-inside-work-tree"], until), Answer::Yes(_));
     let top = match ask(start, &["rev-parse", "--show-toplevel"], until) {
         Answer::Yes(out) => line(&out),
-        // Git ends in the same way where no repository is and where it cannot read the one that is there.
-        Answer::No(_) if !may_be_in_a_repository(start) => return Found::Missing,
+        Answer::No(_) if !may_be_in_a_repository(start) || no_files() => return Found::Missing,
         Answer::No(_) | Answer::Late => return Found::Unknown,
     };
     match ask(Path::new(&top), &["remote", "get-url", "origin"], until) {
@@ -735,8 +737,15 @@ mod branch_tests {
         let Found::There((url, top)) = locate(&shop.join("src")) else { panic!("it is there") };
         assert_eq!((url.as_str(), top.file_name()), ("example.org/shop", shop.file_name()));
         assert_eq!(locate_until(&shop, Instant::now()), Found::Unknown);
+        // Beside a bare repository that holds the worktrees, and within `.git`, git reads the repository and says that no files are there.
+        let worktrees = root.join("worktrees");
+        std::fs::create_dir(&worktrees).unwrap();
+        git(&root, &["clone", "-q", "--bare", "origin", "worktrees/.bare"]);
+        std::fs::write(worktrees.join(".git"), "gitdir: ./.bare\n").unwrap();
+        git(&worktrees, &["worktree", "add", "-q", "one", "other"]);
+        assert!(matches!(locate(&worktrees.join("one")), Found::There(_)));
         std::fs::write(root.join("file"), "").unwrap();
-        for dir in ["", "gone", "gone/deeper", "file"] {
+        for dir in ["", "gone", "gone/deeper", "file", "worktrees", "worktrees/.bare", "shop/.git", "shop/.git/refs"] {
             assert_eq!(locate(&root.join(dir)), Found::Missing, "{dir}");
         }
         let all = [&clone, &shop, &root.join("gone")].map(|d| d.to_string_lossy().into_owned());
