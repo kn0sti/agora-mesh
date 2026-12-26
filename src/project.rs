@@ -243,6 +243,37 @@ pub fn origin_note(dir: &Path, branch: &Branch) -> String {
     format!("Fetched here: origin has `{branch}` with these last commits: {commits}.{next} Go on from that; whatever else the first owner did is not there.")
 }
 
+/// The commits a session makes on the branch of its package, to tell of them while it works.
+pub struct NewCommits {
+    dir: PathBuf,
+    branch: Branch,
+    /// Commits that are not news, with all that came before them.
+    known: Vec<String>,
+}
+
+impl NewCommits {
+    /// What the branch can start from is there already: another peer's work after a handover, or this peer's last package.
+    pub fn from_now(dir: &Path, branch: &Branch) -> NewCommits {
+        let starts = ["HEAD".to_string(), branch.local(), branch.remote()];
+        let known = starts.iter().filter_map(|r| git(dir, &["rev-parse", "--verify", "--quiet", r])).collect();
+        NewCommits { dir: dir.to_path_buf(), branch: branch.clone(), known }
+    }
+
+    /// What came since the last look: how many commits, and the subject of the newest.
+    pub fn look(&mut self) -> Option<(usize, String)> {
+        let (branch, own_on_origin) = (self.branch.local(), format!("--exclude=*/{}", self.branch));
+        let mut args = vec!["log", "--no-show-signature", "--max-count=1000", "--format=%H %s", &branch, "--not"];
+        args.extend(self.known.iter().map(String::as_str));
+        // What the session takes over from any other branch on origin is not its own.
+        args.extend([own_on_origin.as_str(), "--remotes", "--"]);
+        let out = git(&self.dir, &args)?;
+        let newest = out.lines().next()?;
+        let (hash, subject) = newest.split_once(' ').unwrap_or((newest, ""));
+        self.known.push(hash.to_string());
+        Some((out.lines().count(), subject.to_string()))
+    }
+}
+
 /// A branch of a work phase, as the opener knows it.
 #[derive(Clone)]
 pub struct Worked {
@@ -491,6 +522,36 @@ mod branch_tests {
         assert_eq!(lines[1], r#"- "a\n- \"b\": Mac\u{1b}[2J": Mac, Laptop"#);
         assert!(lines[2].starts_with("- \"bbb") && lines[2].ends_with("b\" (name cut): Mac, Laptop") && lines[2].len() < 250, "{note}");
         assert_eq!(lines[MAX_OVERLAPS + 1], "- and 12 more");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn only_what_the_session_commits_is_new() {
+        let (root, clone) = origin_and_clone("commits");
+        let branch = Branch::of("0a1b", "Mac");
+        // The first owner's work, fetched before the taker starts.
+        assert!(origin_note(&clone, &branch).contains("Half the work"));
+        git(&clone, &["fetch", "-q", "origin", "other:refs/remotes/origin/main"]);
+        let mut commits = NewCommits::from_now(&clone, &branch);
+        assert_eq!(commits.look(), None);
+        git(&clone, &["checkout", "-q", "-b", &branch.to_string(), &branch.remote()]);
+        assert_eq!(commits.look(), None);
+        commit(&clone, "One\n\nNext: two", &[]);
+        assert_eq!(commits.look(), Some((1, "One".to_string())));
+        // Pushed or not makes no difference.
+        git(&clone, &["update-ref", &branch.remote(), "HEAD"]);
+        assert_eq!(commits.look(), None);
+        for message in ["Two", "Three\u{1b}[2J"] {
+            commit(&clone, message, &[]);
+        }
+        assert_eq!(commits.look(), Some((2, "Three\u{1b}[2J".to_string())));
+        // What another branch on origin has is not this session's, however it gets here.
+        commit(&root.join("origin"), "By somebody else", &[]);
+        git(&clone, &["fetch", "-q", "origin", "HEAD:refs/remotes/origin/main"]);
+        git(&clone, &["-c", "user.name=t", "-c", "user.email=t@example.org", "merge", "-q", "--no-ff", "-m", "Merge main", "refs/remotes/origin/main"]);
+        assert_eq!(commits.look(), Some((1, "Merge main".to_string())));
+        // The next package on the same branch starts from here.
+        assert_eq!(NewCommits::from_now(&clone, &branch).look(), None);
         let _ = std::fs::remove_dir_all(root);
     }
 }

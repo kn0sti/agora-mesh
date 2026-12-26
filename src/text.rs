@@ -44,12 +44,14 @@ pub fn one_line(text: &str, max: usize) -> String {
 }
 
 /// Whether a line looks like one the daemon writes itself: the head of a
-/// message, `[#7 Mac · CRITIQUE]`, or news from the shared memory.
+/// message, `[#7 Mac · CRITIQUE]`, news from the shared memory, or a line
+/// about a package that is being worked on.
 fn looks_like_ours(line: &str) -> bool {
     let line = seen(line);
     let Some(rest) = line.trim_start().strip_prefix(['[', '［']) else { return false };
     let words = rest.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
-    words.starts_with(['#', '＃', '﹟']) || words.starts_with("shared memory")
+    let progress = words.strip_prefix("progress").is_some_and(|rest| rest.trim_start().starts_with([']', '］']));
+    words.starts_with(['#', '＃', '﹟']) || words.starts_with("shared memory") || progress
 }
 
 /// What goes into a room's log and to a session. A line that looks like the
@@ -109,6 +111,7 @@ mod tests {
             }
         }
         assert!(message("［＃9 Mac · PASS]").starts_with("| "));
+        assert_eq!(message("[Progress ] Mac, package #1: x\n[progress so far]"), "| [Progress ] Mac, package #1: x\n[progress so far]");
         // What such a character is in stays as it is.
         assert_eq!(message("👩\u{200d}💻 [1]"), "👩\u{200d}💻 [1]");
     }

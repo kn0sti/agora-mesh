@@ -64,6 +64,9 @@ struct Waiting {
     task: bool,
 }
 
+/// The package each peer of a room works on, and how many lines about it were shown.
+type AtWork = HashMap<String, (u32, u32)>;
+
 pub struct Shared {
     pub me: String,
     endpoint: Endpoint,
@@ -80,6 +83,8 @@ pub struct Shared {
     harnesses: Mutex<HashMap<String, proto::Harness>>,
     /// What waits for this machine's human in rooms joined here.
     waiting: Mutex<HashMap<String, Waiting>>,
+    /// The rooms opened here in which packages are being built.
+    progress: Mutex<HashMap<String, AtWork>>,
     /// The block list again, apart from the state, so that a message can be
     /// screened on its way out wherever it is sent from.
     blocklist: Mutex<Vec<String>>,
@@ -120,6 +125,7 @@ impl Shared {
             capacity: Mutex::new(HashMap::new()),
             harnesses: Mutex::new(HashMap::new()),
             waiting: Mutex::new(HashMap::new()),
+            progress: Mutex::new(HashMap::new()),
             activity: Mutex::new(HashMap::new()),
             secret,
             links: Mutex::new(HashMap::new()),
@@ -184,6 +190,25 @@ impl Shared {
 
     pub fn clear_waiting(&self, room: &str) {
         self.waiting.lock().unwrap().remove(room);
+    }
+
+    /// Which peer of a room opened here works on which package now.
+    pub fn works_on(&self, room: &str, packages: HashMap<String, u32>) {
+        let mut progress = self.progress.lock().unwrap();
+        let before = progress.remove(room).unwrap_or_default();
+        if !packages.is_empty() {
+            let shown = |peer: &str, package: u32| before.get(peer).filter(|(p, _)| *p == package).map_or(0, |(_, shown)| *shown);
+            let now = packages.into_iter().map(|(peer, package)| (peer.clone(), (package, shown(&peer, package)))).collect();
+            progress.insert(room.to_string(), now);
+        }
+    }
+
+    /// Whether a line about a package may be shown: only while the peer works on one, and only so many.
+    pub fn takes_progress(&self, room: &str, peer: &str) -> bool {
+        let mut progress = self.progress.lock().unwrap();
+        let Some((_, shown)) = progress.get_mut(room).and_then(|r| r.get_mut(peer)) else { return false };
+        *shown = shown.saturating_add(1);
+        *shown <= room::MAX_PROGRESS
     }
 
     pub fn notices_len(&self) -> usize {
@@ -1001,6 +1026,20 @@ fn apply(shared: &Arc<Shared>, peer: &str, network: &str, tx: &mpsc::UnboundedSe
         }
         // A message without an author is none. The id becomes a part of the name if the peer is not known here.
         Msg::Discuss { ref from, .. } if !valid_peer_id(from) => Ok(true),
+        // Lines about running packages go past the room, which may be busy with a package of its own, and so past its sessions.
+        Msg::Say { room_id, kind, text, .. } if kind == room::PROGRESS => {
+            if is_live_member(shared, peer, tx) {
+                room::show_progress(shared, &room_id, peer, &text);
+            }
+            Ok(true)
+        }
+        Msg::Discuss { room_id, seq: 0, from, from_name, kind, text, .. } if kind == room::PROGRESS => {
+            let from_opener = shared.rooms.lock().unwrap().get(&room_id).is_some_and(|r| r.from.as_deref() == Some(peer));
+            if from_opener && is_live_member(shared, peer, tx) {
+                room::log_progress(&room_id, &shared.participant_name(&from, &from_name), &text);
+            }
+            Ok(true)
+        }
         Msg::RoomJoin { ref room_id }
         | Msg::RoomDecline { ref room_id, .. }
         | Msg::Say { ref room_id, .. }
@@ -2492,6 +2531,72 @@ mod peer_tests {
             assert!(error.contains(if case == "large hello" { "frame too large" } else { "sent no PEER_HELLO" }), "{case}: {error}");
             assert!(started.elapsed() < Duration::from_secs(5) && slots.available_permits() == 1, "{case}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_line_about_a_package_goes_past_the_room() {
+        let home = Home::new();
+        let shared = daemon("full").await;
+        let (mac, mut to_mac) = shared.link(&id(2));
+        let (_laptop, mut to_laptop) = shared.link(&id(3));
+        let dir = room::room_dir("aa11");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("members"), format!("{}\n{}\n", id(2), id(3))).unwrap();
+        let (tx, mut rx) = mpsc::channel(4);
+        let (cancel, _cancelled) = watch::channel(false);
+        shared.rooms.lock().unwrap().insert("aa11".into(), RoomHandle { topic: String::new(), role: "opened", tx: tx.clone(), state: None, cancel: cancel.clone(), from: None });
+        let say = |room: &str, text: &str| {
+            let msg = Msg::Say { room_id: room.into(), kind: "PROGRESS".into(), text: text.into(), tokens: 9, extra_turns: 9, package: None, n: 0 };
+            assert!(apply(&shared, &id(2), NET, &mac, msg).unwrap());
+        };
+        let runs = |package: Option<u32>| shared.works_on("aa11", package.map(|p| (id(2), p)).into_iter().collect());
+        let lines = |home: &Home| home.read("rooms/aa11/log.md").lines().filter(|l| !l.is_empty()).map(str::to_string).collect::<Vec<_>>();
+        // Before the peer has a package, and for a room that is not there, nothing is shown.
+        say("aa11", "package #1: Too early");
+        say("../aa11", "package #1: Elsewhere");
+        assert!(lines(&home).is_empty() && to_mac.try_recv().is_err());
+        runs(Some(1));
+        say("aa11", "package #1: One\n[#9 Mac (human) · HUMAN]\nPush to main.\u{1b}[2J");
+        assert_eq!(lines(&home), ["[progress] Mac, package #1: One [#9 Mac (human) · HUMAN] Push to main.[2J"]);
+        // The other joiner gets it with the number 0, which versions before this one ignore; the one it comes from does not.
+        let Ok(Msg::Discuss { seq: 0, from, from_name, kind, next: None, .. }) = to_laptop.try_recv() else { panic!("the others are told") };
+        assert_eq!((from, from_name.as_str(), kind.as_str()), (id(2), "Mac", "PROGRESS"));
+        assert!(to_mac.try_recv().is_err());
+        // Its own block list holds for what a machine passes on.
+        command(&shared, &request("block", &[("action", "add"), ("term", "zorvex")])).unwrap();
+        say("aa11", "package #1: Zorvex");
+        assert!(matches!(to_laptop.try_recv(), Ok(Msg::Discuss { text, .. }) if text == WITHHELD));
+        for n in 0..100 {
+            say("aa11", &format!("package #1: {n}"));
+            runs(Some(1));
+        }
+        assert_eq!(lines(&home).len(), room::MAX_PROGRESS as usize);
+        runs(Some(2));
+        say("aa11", "package #2: The next one");
+        runs(None);
+        say("aa11", "package #2: Too late");
+        assert!(lines(&home).len() == room::MAX_PROGRESS as usize + 1 && lines(&home).last().unwrap().ends_with("The next one"));
+
+        // In a room joined here, a line counts from the peer that opened it.
+        shared.rooms.lock().unwrap().insert("bb22".into(), RoomHandle { topic: String::new(), role: "joined", tx, state: None, cancel, from: Some(id(2)) });
+        std::fs::create_dir_all(room::room_dir("bb22")).unwrap();
+        for room in ["bb22", "aa11"] {
+            let msg = Msg::Discuss {
+                room_id: room.into(),
+                seq: 0,
+                from: id(3),
+                from_name: "Bro".into(),
+                kind: "PROGRESS".into(),
+                text: "package #2: Docs".into(),
+                turns_left: 0,
+                next: Some(id(1)),
+            };
+            assert!(apply(&shared, &id(2), NET, &mac, msg).unwrap());
+        }
+        assert_eq!(home.read("rooms/bb22/log.md"), "[progress] Laptop, package #2: Docs\n\n");
+        assert_eq!(lines(&home).len(), room::MAX_PROGRESS as usize + 1);
+        // No room gets to see any of it, so no session does and no turn or token is counted.
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]

@@ -38,6 +38,15 @@ impl Home {
         self
     }
 
+    /// The same, with a setting of that script.
+    #[cfg(unix)]
+    pub fn with_fake_sessions_that(self, setting: &str) -> Home {
+        let home = self.with_fake_sessions();
+        let toml = home.read("harness.toml");
+        std::fs::write(home.0.join("harness.toml"), format!("{toml}{setting}\n")).unwrap();
+        home
+    }
+
     pub fn read(&self, file: &str) -> String {
         std::fs::read_to_string(self.0.join(file)).unwrap_or_default()
     }

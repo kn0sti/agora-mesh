@@ -237,23 +237,36 @@ check "the first to answer a split is asked to pick holes in it" 'grep -A1 "Mac 
 check "it is asked once: the room then agrees and works" '[ "$(grep -c "Mac · CRITIQUE" "$LOG8J")" = 1 ] && grep -q "Mac · CONSENSUS" "$LOG8J" && grep -q "closed: work finished;" "$T/out8j"'
 restart
 
-# 8k. When a room closes after the work, the result names each file that was
-# changed on more than one branch.
+# 8k. While the packages are built, each daemon tells the room of new commits,
+# for the humans who follow it. When the room closes, the result names each
+# file that was changed on more than one branch.
 git init -q --bare "$T/origin8k.git"
 git clone -q "$T/origin8k.git" "$T/repo8kA" 2>/dev/null
 git -C "$T/repo8kA" -c user.name=t -c user.email=t@example.org commit -q --allow-empty -m start
 git -C "$T/repo8kA" push -q origin HEAD 2>/dev/null
 git clone -q "$T/origin8k.git" "$T/repo8kB" 2>/dev/null
 b project add "$T/repo8kB" >/dev/null
+b block add "Zorvex" >/dev/null
 a stop >/dev/null; b stop >/dev/null; sleep 1
-export FAKE_COMMIT=3; a status >/dev/null; b status >/dev/null; unset FAKE_COMMIT; both_online
+export AGORA_PROGRESS_EVERY=1 FAKE_COMMIT=3; a status >/dev/null; b status >/dev/null; unset AGORA_PROGRESS_EVERY FAKE_COMMIT; both_online
+: > "$T/a/fake-turns.log"; : > "$T/b/fake-turns.log"
 (cd "$T/repo8kA" && a discuss "Build in steps" --with Heimserver --turns 3 > "$T/out8k" 2>&1)
 ROOM8K="$(ls -t "$T/a/rooms" | head -1)"
 LOG8K="$T/a/rooms/$ROOM8K/log.md"
+LOG8KB="$T/b/rooms/$ROOM8K/log.md"
+first() { grep -n "$1" "$LOG8K" | head -1 | cut -d: -f1; }
+last() { grep -n "$1" "$LOG8K" | tail -1 | cut -d: -f1; }
+told() { grep -q "^\[progress\] $2: 2 commits, the last one: Third step" "$1"; }
+check "both machines show the commits of both packages while they are built" 'told "$LOG8K" "Mac, package #1" && told "$LOG8K" "Heimserver, package #2" && told "$LOG8KB" "Mac, package #1" && told "$LOG8KB" "Heimserver, package #2"'
+check "the opener shows the other peer's commits while its own session works" '[ "$(first "^\[progress\] Heimserver")" -lt "$(first "Mac · DONE")" ]'
+check "nothing is told of a package after its report" '[ "$(last "^\[progress\] Heimserver")" -lt "$(first "Heimserver · DONE")" ] && [ "$(last "^\[progress\] Mac")" -lt "$(first "Mac · DONE")" ]'
+check "a subject with a blocked term stays on its machine" 'grep -q "^\[progress\] Heimserver, \[withheld" "$LOG8K" && ! grep -q "Heimserver.*Zorvex" "$LOG8K" && grep -q "^\[progress\] Heimserver, package #2: First step for Zorvex" "$LOG8KB"'
+check "no session is told of it, and nothing is counted" '! grep -qi "progress\|Third step" "$T/a/fake-turns.log" "$T/b/fake-turns.log" && grep -q "; 9 messages; .*all peers: 990 tokens" "$T/out8k" && [ "$(grep -c "^\[#" "$LOG8KB")" = 9 ]'
 check "the result names a file that was changed on both branches, and no other" 'grep -q "^WORKRESULT" "$T/out8k" && grep -A2 "^Checked on origin: 1 file was changed on more than one branch" "$T/out8k" | grep -q "^- \"shared notes.txt\": Mac, Heimserver$"'
 check "the other machine has the same result" 'wait_for 5 "grep -q \"shared notes.txt\" \"$T/b/rooms/$ROOM8K/result.md\""'
 check "a result says so when the branches could not be compared" 'grep -q "^Checked on origin: whether a file was changed on more than one branch is not known" "$T/out7" && grep -q "^This is incomplete.*agora/$ROOM7/heimserver. of Heimserver, .agora/$ROOM7/mac. of Mac" "$T/out7"'
 check "a room without a project says nothing about files" '! grep -q "Checked on origin" "$T/out8b"'
+b block remove "Zorvex" >/dev/null
 restart
 
 # 9. A lean room discusses without tools and starts a second session for the

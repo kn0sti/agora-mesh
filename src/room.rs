@@ -12,7 +12,7 @@ use anyhow::{Result, anyhow, bail};
 use tokio::sync::{mpsc, watch};
 
 use crate::daemon::Shared;
-use crate::project::{self, Branch, Worked};
+use crate::project::{self, Branch, NewCommits, Worked};
 use crate::proto::{self, KINDS, Member, Msg, Participant};
 use crate::session::{Session, is_limit};
 use crate::state::{append_private, home, private_dir, write_private};
@@ -30,6 +30,14 @@ const GO_TIMEOUT: Duration = Duration::from_secs(55 * 60);
 const MAX_HELD: usize = 8;
 /// How long a room waits for a human after NEED_HUMAN before it closes.
 const PAUSE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+/// Seconds between two looks for new commits while a session works on a package.
+const PROGRESS_EVERY: u64 = if cfg!(test) { 1 } else { 30 };
+/// Lines about the commits of one package.
+pub const MAX_PROGRESS: u32 = 20;
+/// The kind of such a line. It is for the humans who follow the room and no
+/// message of it: it has no number, and no session is told it. Versions that
+/// do not know it ignore a SAY of this kind and a DISCUSS_MSG with the number 0.
+pub const PROGRESS: &str = "PROGRESS";
 
 pub enum RoomEvent {
     Remote(String, Msg),
@@ -247,7 +255,71 @@ pub fn room_dir(room_id: &str) -> PathBuf {
 fn append(dir: &Path, file: &str, text: &str) {
     use std::io::Write;
     if let Ok(mut f) = append_private(&dir.join(file)) {
-        let _ = writeln!(f, "{text}");
+        // In one piece, because a line about progress can come from another task.
+        let _ = f.write_all(format!("{text}\n").as_bytes());
+    }
+}
+
+/// Writes a line about a running package into the room's log on this machine.
+pub fn log_progress(room_id: &str, name: &str, text: &str) {
+    append(&room_dir(room_id), "log.md", &format!("[progress] {name}, {}\n", text::one_line(text, 200)));
+}
+
+/// Shows a line about a package in a room opened here: on this machine and on
+/// those of the other joiners. Only from the peer that works on it now.
+pub fn show_progress(shared: &Shared, room_id: &str, from: &str, text: &str) {
+    if !shared.takes_progress(room_id, from) {
+        return;
+    }
+    let (from_name, text) = (shared.name_of(from), text::one_line(text, 2000));
+    log_progress(room_id, &from_name, &text);
+    let joiners = std::fs::read_to_string(room_dir(room_id).join("members")).unwrap_or_default();
+    for peer in joiners.lines().filter(|p| *p != from) {
+        let (room_id, from, from_name, text) = (room_id.to_string(), from.to_string(), from_name.clone(), text.clone());
+        shared.send_to(peer, Msg::Discuss { room_id, seq: 0, from, from_name, kind: PROGRESS.into(), text, turns_left: 0, next: None });
+    }
+}
+
+/// Looks for new commits while a session of this machine works on a package.
+struct Progress {
+    package: u32,
+    commits: NewCommits,
+    left: u32,
+}
+
+impl Progress {
+    fn new(package: u32, dir: &Path, branch: &Branch) -> Progress {
+        Progress { package, commits: NewCommits::from_now(dir, branch), left: MAX_PROGRESS }
+    }
+
+    /// The next line, if there is something to tell.
+    fn line(&mut self) -> Option<String> {
+        if self.left == 0 {
+            return None;
+        }
+        let (count, subject) = self.commits.look()?;
+        self.left -= 1;
+        let last = if self.left == 0 { " (no more lines about it)" } else { "" };
+        let count = if count > 1 { format!("{count} commits, the last one: ") } else { String::new() };
+        // It is shown shorter. Cut to that here, it could hold half a term that the block list looks for.
+        Some(text::one_line(&format!("package #{}{last}: {count}{subject}", self.package), 2000))
+    }
+}
+
+/// Waits for a session's work on a package, and tells of its commits meanwhile.
+async fn telling<T>(work: impl Future<Output = T>, progress: &mut Option<Progress>, tell: impl Fn(&str)) -> T {
+    let every = std::env::var("AGORA_PROGRESS_EVERY").ok().and_then(|s| s.parse().ok()).unwrap_or(PROGRESS_EVERY);
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            biased;
+            done = &mut work => return done,
+            _ = tokio::time::sleep(Duration::from_secs(every)), if every > 0 && progress.is_some() => {
+                if let Some(line) = progress.as_mut().and_then(Progress::line) {
+                    tell(&line);
+                }
+            }
+        }
     }
 }
 
@@ -551,6 +623,7 @@ pub async fn run_opener(
         None => topic.clone(),
     };
     let outcome = room.run(&brief_topic).await;
+    room.shared.works_on(&room.room_id, HashMap::new());
     let (reason, result) = match &outcome {
         Ok((reason, result)) => (reason.clone(), result.clone()),
         Err(e) => ("error".to_string(), e.to_string()),
@@ -861,15 +934,21 @@ Below your text the daemon adds which files were changed on more than one branch
                     self.shared.send_to(&owner, work);
                 }
             }
-            if !pkgs.iter().any(|p| p.state == PkgState::Running) {
+            let running: HashMap<String, u32> = pkgs.iter().filter(|p| p.state == PkgState::Running).map(|p| (p.owner.clone(), p.id)).collect();
+            let over = running.is_empty();
+            self.shared.works_on(&self.room_id, running);
+            if over {
                 break;
             }
             let (i, kind, text) = if let Some(i) = mine {
                 let note = taker_note(pkgs[i].taken_from.is_some() && self.has_project, &self.work_dir, &pkgs[i].branch, pkgs[i].note.as_deref());
                 let prompt = work_prompt(pkgs[i].id, &pkgs[i].title, &pkgs[i].branch, pkgs[i].taken_from.as_deref(), note.as_deref(), self.has_project);
-                let mut reply = self.work_turn(&prompt).await;
+                let mut progress = self.has_project.then(|| Progress::new(pkgs[i].id, &self.work_dir, &pkgs[i].branch));
+                let (shared, room_id) = (self.shared.clone(), self.room_id.clone());
+                let tell = |line: &str| show_progress(&shared, &room_id, &shared.me, line);
+                let mut reply = telling(self.work_turn(&prompt), &mut progress, tell).await;
                 if reply.as_ref().is_ok_and(|r| parse_report(r).is_none()) {
-                    reply = self.work_turn(NOT_A_REPORT).await;
+                    reply = telling(self.work_turn(NOT_A_REPORT), &mut progress, tell).await;
                 }
                 let facts = || project::branch_facts(&self.work_dir, &pkgs[i].branch);
                 match reply {
@@ -1852,9 +1931,16 @@ This answer needs no kind on the first line.{project_note}\n\nQuestion: {}",
                 news.clear();
                 let worker = work_session.as_mut().unwrap_or(&mut session);
                 worker.timeout = if minutes > 0 { Duration::from_secs(minutes as u64 * 60) } else { WORK_TIMEOUT };
-                let mut turn = worker.turn(&prompt).await;
+                let mut progress = has_clone.then(|| Progress::new(package, &work_dir, &branch));
+                let tell = |line: &str| {
+                    log_progress(&invite.room_id, &my_name, line);
+                    // No package and no number: it is no report, and nothing is counted or sent again.
+                    let msg = Msg::Say { room_id: invite.room_id.clone(), kind: PROGRESS.into(), text: line.into(), tokens: 0, extra_turns: 0, package: None, n: 0 };
+                    shared.send_to(&invite.from, msg);
+                };
+                let mut turn = telling(worker.turn(&prompt), &mut progress, tell).await;
                 if turn.as_ref().is_ok_and(|r| parse_report(r).is_none()) {
-                    turn = worker.turn(NOT_A_REPORT).await;
+                    turn = telling(worker.turn(NOT_A_REPORT), &mut progress, tell).await;
                 }
                 if let Some(c) = worker.capacity {
                     shared.report_capacity(c);
@@ -1987,7 +2073,7 @@ mod joiner_tests {
         invite: Invite,
         events: mpsc::Sender<RoomEvent>,
         sent: mpsc::UnboundedReceiver<Msg>,
-        _cancel: watch::Sender<bool>,
+        cancel: watch::Sender<bool>,
     }
 
     impl Joined {
@@ -2015,7 +2101,7 @@ mod joiner_tests {
             let (events, rx) = mpsc::channel(64);
             let (cancel, cancelled) = watch::channel(false);
             tokio::spawn(run_joiner(shared.clone(), invite.clone(), rx, cancelled));
-            Joined { shared, invite, events, sent, _cancel: cancel }
+            Joined { shared, invite, events, sent, cancel }
         }
 
         async fn opener_says(&self, msg: Msg) {
@@ -2308,6 +2394,46 @@ mod joiner_tests {
     }
 
     #[tokio::test]
+    async fn commits_are_told_while_a_package_is_built_and_not_after() {
+        for stopped in [false, true] {
+            let home = Home::new().with_fake_sessions_that("FAKE_COMMIT = \"3\"");
+            a_package_with_commits(&home, stopped).await;
+        }
+    }
+
+    async fn a_package_with_commits(home: &Home, stopped: bool) {
+        let clone = home.0.join("clone");
+        std::fs::create_dir(&clone).unwrap();
+        for args in [&["init", "-q"][..], &["remote", "add", "origin", "https://example.org/shop"]] {
+            assert!(std::process::Command::new("git").arg("-C").arg(&clone).args(args).status().unwrap().success());
+        }
+        let mut room = Joined::new("full", |i, _| i.project = Some("example.org/shop".into())).await;
+        // The room's task has not run yet: it starts with the next `await`.
+        room.shared.state.lock().unwrap().projects.push(clone.to_string_lossy().into());
+        assert_eq!(room.next().await.0, "JOINED");
+        room.work(1, "backend", "agora/0a1b2c3d/heimserver").await;
+        let mut said: Vec<(String, String, u32, Option<u32>)> = vec![];
+        while said.last().is_none_or(|last| last.0 == "PROGRESS") {
+            if let Msg::Say { kind, text, n, package, .. } = tokio::time::timeout(Duration::from_secs(20), room.sent.recv()).await.unwrap().unwrap() {
+                said.push((kind, text, n, package));
+                if stopped {
+                    room.cancel.send(true).unwrap();
+                }
+            }
+        }
+        // To a version that does not know these lines they must not look like a contribution or a report.
+        assert_eq!(said[0], ("PROGRESS".into(), "package #1: First step for Zorvex".into(), 0, None));
+        if !stopped {
+            assert_eq!(said[1], ("PROGRESS".into(), "package #1: 2 commits, the last one: Third step".into(), 0, None));
+        }
+        let report = said.last().unwrap();
+        assert_eq!((report.0.as_str(), report.2, report.3), (if stopped { "BLOCKED" } else { "DONE" }, 1, Some(1)));
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(room.sent.try_recv().is_err());
+        assert!(home.read(&format!("rooms/{ROOM}/log.md")).contains("\n[progress] Heimserver, package #1: First step for Zorvex\n"));
+    }
+
+    #[tokio::test]
     async fn a_package_on_a_branch_of_another_name_is_not_started() {
         let home = Home::new().with_fake_sessions();
         let mut room = Joined::new("full", |_, _| {}).await;
@@ -2328,6 +2454,28 @@ mod joiner_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_package_has_only_so_many_lines_and_the_last_one_says_so() {
+        let home = crate::testing::Home::new();
+        let git =
+            |args: &[&str]| std::process::Command::new("git").arg("-C").arg(&home.0).args(["-c", "user.name=t", "-c", "user.email=t@example.org"]).args(args).status().unwrap();
+        git(&["init", "-q"]);
+        git(&["checkout", "-q", "-b", "agora/0a1b/mac"]);
+        let mut progress = Progress::new(7, &home.0, &Branch::of("0a1b", "Mac"));
+        progress.left = 2;
+        let mut line = |subject: &str| {
+            git(&["commit", "-q", "--allow-empty", "-m", subject]);
+            progress.line()
+        };
+        assert_eq!(line("One\u{1b}[2J\ttab").as_deref(), Some("package #7: One[2J tab"));
+        assert_eq!(line("Two").as_deref(), Some("package #7 (no more lines about it): Two"));
+        assert_eq!(line("Three"), None);
+        // A long subject is cut where it is shown.
+        private_dir(&room_dir("0a1b")).unwrap();
+        log_progress("0a1b", "Mac", &format!("package #7: {}", "x".repeat(5000)));
+        assert!(home.read("rooms/0a1b/log.md").len() < 230);
+    }
 
     #[test]
     fn a_proposal_is_its_authors_agreement() {

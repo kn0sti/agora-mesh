@@ -16,7 +16,7 @@ While a room runs:
 
 | Command | |
 |---|---|
-| `agora rooms`, `agora watch <room>` | list rooms and invitations; follow one live |
+| `agora rooms`, `agora watch <room>` | list rooms and invitations; follow one live, with the new commits while the peers work |
 | `agora rooms <room>` | all of an invitation, or of the split, the package or the task that waits for your go |
 | `agora accept <room>` | take an invitation, unless `agora trust <name> --level 2` lets that peer's invitations through |
 | `agora say <room> "<text>"` | say something as a human, or answer when the agents ask you |
