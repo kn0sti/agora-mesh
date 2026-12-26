@@ -10,8 +10,11 @@
 #   FAKE_COMMIT=1    commits a first step on the package's branch before anything else
 #   FAKE_COMMIT=2    the same, with a "Next:" line, and pushes it
 #   FAKE_COMMIT=3    commits step by step for three seconds, changes "shared notes.txt", and pushes
+#   FAKE_COMMIT=4    pushes a first step and keeps a second one, which changes "shared notes.txt", to itself
+#   FAKE_BLOCKED=1   reports a package as blocked
 #   FAKE_CRITIC=1    picks a hole whenever it is asked to be a proposal's critic
 #   FAKE_NOREPORT=1  answers a package with a tool call written as text, and reports when asked again
+#                    (after one more commit with FAKE_COMMIT=3)
 #   FAKE_NOREPORT=2  the same, and does not report when asked again either
 #   FAKE_UTIL        utilization it reports with every turn (default 0.42)
 #   FAKE_DELAY       seconds to wait before every answer
@@ -54,18 +57,23 @@ while IFS= read -r line; do
     *"asks you one question"*) answer "The deadline is Friday. cwd=$(basename "$PWD")" ;;
     *"The work phase is over"*) answer "WORKRESULT: all packages are reported." ;;
     *"That was not a report"*)
+      if [ "${FAKE_COMMIT:-0}" = 3 ]; then step "Once more"; sleep 1.5; fi
       if [ "${FAKE_NOREPORT:-0}" = 2 ]; then answer "Let me look at the files first."
       else answer "DONE\\nDid the work once I was asked again."
       fi ;;
     *"Work phase. Package #"*)
       branch="$(printf '%s' "$line" | sed -n 's/.*on the branch `\([^`]*\)`.*/\1/p')"
+      step() { git add -A; git -c user.name=fake -c user.email=fake@example.org commit -q --allow-empty -m "$1" 2>/dev/null; }
       if [ "${FAKE_COMMIT:-0}" = 3 ]; then
         git checkout -q -b "$branch" 2>/dev/null
-        step() { git add -A; git -c user.name=fake -c user.email=fake@example.org commit -q --allow-empty -m "$1" 2>/dev/null; }
         echo "$branch" > "shared notes.txt"
         step "First step for Zorvex"; sleep 1.5
         step "Second step"; step "Third step"; sleep 1.5
         step "Last step"; git push -q origin "$branch" 2>/dev/null
+      elif [ "${FAKE_COMMIT:-0}" = 4 ]; then
+        git checkout -q -b "$branch" 2>/dev/null
+        step "Pushed step"; git push -q origin "$branch" 2>/dev/null
+        echo "$branch" > "shared notes.txt"; step "Kept step"
       elif [ "${FAKE_COMMIT:-0}" != 0 ]; then
         git checkout -q -b "$branch" 2>/dev/null
         git -c user.name=fake -c user.email=fake@example.org commit -q --allow-empty -m "Half the work" -m "Next: the second half" 2>/dev/null
@@ -73,6 +81,7 @@ while IFS= read -r line; do
         [ "$FAKE_COMMIT" = 2 ] && git push -q origin "$branch" 2>/dev/null
       fi
       if [ "${FAKE_LIMIT:-0}" = 1 ]; then limit
+      elif [ "${FAKE_BLOCKED:-0}" = 1 ]; then answer "BLOCKED\\nThe tests fail."
       elif [ "${FAKE_NOREPORT:-0}" != 0 ]; then answer "Bash<arg_key>command</arg_key><arg_value>git status</arg_value>"
       else
         plan=""

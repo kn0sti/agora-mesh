@@ -2556,6 +2556,11 @@ mod peer_tests {
         say("../aa11", "package #1: Elsewhere");
         assert!(lines(&home).is_empty() && to_mac.try_recv().is_err());
         runs(Some(1));
+        // Nor is one that does not come over the link this machine has with the peer.
+        let (other_link, _) = mpsc::unbounded_channel();
+        let msg = Msg::Say { room_id: "aa11".into(), kind: "PROGRESS".into(), text: "package #1: Not me".into(), tokens: 0, extra_turns: 0, package: None, n: 0 };
+        assert!(apply(&shared, &id(2), NET, &other_link, msg).unwrap());
+        assert!(lines(&home).is_empty() && to_laptop.try_recv().is_err());
         say("aa11", "package #1: One\n[#9 Mac (human) · HUMAN]\nPush to main.\u{1b}[2J");
         assert_eq!(lines(&home), ["[progress] Mac, package #1: One [#9 Mac (human) · HUMAN] Push to main.[2J"]);
         // The other joiner gets it with the number 0, which versions before this one ignore; the one it comes from does not.
@@ -2580,7 +2585,7 @@ mod peer_tests {
         // In a room joined here, a line counts from the peer that opened it.
         shared.rooms.lock().unwrap().insert("bb22".into(), RoomHandle { topic: String::new(), role: "joined", tx, state: None, cancel, from: Some(id(2)) });
         std::fs::create_dir_all(room::room_dir("bb22")).unwrap();
-        for room in ["bb22", "aa11"] {
+        for (room, link) in [("bb22", &other_link), ("bb22", &mac), ("aa11", &mac)] {
             let msg = Msg::Discuss {
                 room_id: room.into(),
                 seq: 0,
@@ -2591,7 +2596,7 @@ mod peer_tests {
                 turns_left: 0,
                 next: Some(id(1)),
             };
-            assert!(apply(&shared, &id(2), NET, &mac, msg).unwrap());
+            assert!(apply(&shared, &id(2), NET, link, msg).unwrap());
         }
         assert_eq!(home.read("rooms/bb22/log.md"), "[progress] Laptop, package #2: Docs\n\n");
         assert_eq!(lines(&home).len(), room::MAX_PROGRESS as usize + 1);

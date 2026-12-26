@@ -6,8 +6,17 @@ Notes for versions before 0.6.2 are on the [releases page](https://github.com/kn
 
 ### Added
 
-- **Files changed on more than one branch:** when a room closes after a work phase, the result names every file that was changed on more than one of the pushed branches, and by whom. If a branch is not on origin or could not be compared, the result says that the comparison is incomplete ([#32](https://github.com/kn0sti/agora-mesh/issues/32)).
+- **Files changed on more than one branch:** when a room closes after a work phase, the result names every file that was changed on more than one of the pushed branches, and by whom. If a branch could not be compared, or its last report does not say that all of it is on origin, the result says that the comparison is incomplete ([#32](https://github.com/kn0sti/agora-mesh/issues/32)).
 - **Progress during the work phase:** while a session works on a package, its new commits appear in `agora watch` on every machine as a short line with the subject, at most every 30 seconds and 20 times per package. The lines are for humans only: no session is told them, and they cost no tokens. Machines on 0.6.1 or 0.6.2 do not show them, and in a room opened on one of these every other machine shows only its own. `AGORA_PROGRESS_EVERY=0` turns them off for the packages of a machine ([#33](https://github.com/kn0sti/agora-mesh/issues/33)).
+
+### Changed
+
+- The report on a package that ends as blocked now comes with what git says about its branch too, as one that is done always did.
+
+### Fixed
+
+- A git that hangs, for example because a clone is on a drive that does not answer, no longer stops the whole daemon when a package is reported or taken over. It is given up after 20 seconds, and the report says so.
+- A commit subject with a carriage return in it could split the line that git's findings are on.
 
 ## 0.6.2
 

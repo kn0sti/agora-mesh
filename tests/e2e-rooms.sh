@@ -267,6 +267,20 @@ check "the other machine has the same result" 'wait_for 5 "grep -q \"shared note
 check "a result says so when the branches could not be compared" 'grep -q "^Checked on origin: whether a file was changed on more than one branch is not known" "$T/out7" && grep -q "^This is incomplete.*agora/$ROOM7/heimserver. of Heimserver, .agora/$ROOM7/mac. of Mac" "$T/out7"'
 check "a room without a project says nothing about files" '! grep -q "Checked on origin" "$T/out8b"'
 b block remove "Zorvex" >/dev/null
+
+# 8l. A package that ends as blocked comes with what git says as well, so the
+# result does not take a branch for compared when its machine kept a commit.
+# With AGORA_PROGRESS_EVERY=0 nobody is told of commits.
+START="$(git -C "$T/repo8kA" rev-list --max-parents=0 HEAD)"
+git -C "$T/repo8kA" checkout -q "$START"; git -C "$T/repo8kB" checkout -q "$START"
+a stop >/dev/null; b stop >/dev/null; sleep 1
+export AGORA_PROGRESS_EVERY=0 FAKE_COMMIT=3; a status >/dev/null
+export FAKE_COMMIT=4 FAKE_BLOCKED=1; b status >/dev/null; unset AGORA_PROGRESS_EVERY FAKE_COMMIT FAKE_BLOCKED; both_online
+(cd "$T/repo8kA" && a discuss "Build, and keep a commit" --with Heimserver --turns 3 > "$T/out8l" 2>&1)
+LOG8L="$T/a/rooms/$(ls -t "$T/a/rooms" | head -1)/log.md"
+check "a report of a blocked package says what git says about the branch" 'grep -A3 "Heimserver · BLOCKED" "$LOG8L" | grep -q "^Checked on Heimserver: .* Kept step and not pushed"'
+check "the result says that a branch was compared without all its commits" 'grep -q "^Checked on origin: in what could be compared, no file" "$T/out8l" && grep -q "^This is incomplete. Compared as on origin.* there: .agora/[0-9a-f]*/heimserver. of Heimserver\.$" "$T/out8l"'
+check "with AGORA_PROGRESS_EVERY=0 no commits are told" 'grep -q "Mac · DONE" "$LOG8L" && ! grep -q "^\[progress\]" "$LOG8L"'
 restart
 
 # 9. A lean room discusses without tools and starts a second session for the
@@ -301,7 +315,7 @@ check "its room still closes with a result" 'grep -q "closed: work finished with
 if [ "$fail" = 0 ]; then
   echo "ALL PASSED"
 else
-  for f in out1 out2 out2b out3 out4 out4b out5 out6 out6b out7 out8 out8b out8c out8c2 out8c4 out8d2 out8e out8f out8g out8h out8i out8j out8k out9 out10; do echo "--- $f"; cat "$T/$f" 2>/dev/null; done
+  for f in out1 out2 out2b out3 out4 out4b out5 out6 out6b out7 out8 out8b out8c out8c2 out8c4 out8d2 out8e out8f out8g out8h out8i out8j out8k out8l out9 out10; do echo "--- $f"; cat "$T/$f" 2>/dev/null; done
   echo "--- daemon log a"; tail -15 "$T/a/daemon.log"
   echo "--- daemon log b"; tail -15 "$T/b/daemon.log"
   [ -n "${LOG8:-}" ] && { echo "--- room log 8"; cat "$LOG8"; }

@@ -6,13 +6,13 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 use tokio::sync::{mpsc, watch};
 
 use crate::daemon::Shared;
-use crate::project::{self, Branch, NewCommits, Worked};
+use crate::project::{self, Branch, GIT_TIMEOUT, NewCommits, Worked};
 use crate::proto::{self, KINDS, Member, Msg, Participant};
 use crate::session::{Session, is_limit};
 use crate::state::{append_private, home, private_dir, write_private};
@@ -280,6 +280,14 @@ pub fn show_progress(shared: &Shared, room_id: &str, from: &str, text: &str) {
     }
 }
 
+/// Asks git about a clone, apart from the daemon's other tasks: a git that
+/// hangs would hold them up, `agora panic` too. Nothing if it takes too long.
+async fn ask_git<T: Send + 'static>(ask: impl FnOnce(Instant) -> T + Send + 'static) -> Option<T> {
+    let until = Instant::now() + GIT_TIMEOUT;
+    let answer = tokio::task::spawn_blocking(move || ask(until)).await.ok()?;
+    (Instant::now() < until).then_some(answer)
+}
+
 /// Looks for new commits while a session of this machine works on a package.
 struct Progress {
     package: u32,
@@ -288,16 +296,25 @@ struct Progress {
 }
 
 impl Progress {
-    fn new(package: u32, dir: &Path, branch: &Branch) -> Progress {
-        Progress { package, commits: NewCommits::from_now(dir, branch), left: MAX_PROGRESS }
+    async fn new(package: u32, dir: &Path, branch: &Branch) -> Option<Progress> {
+        let (dir, branch) = (dir.to_path_buf(), branch.clone());
+        let commits = ask_git(move |until| NewCommits::from_now(&dir, &branch, until)).await?;
+        Some(Progress { package, commits, left: MAX_PROGRESS })
     }
 
     /// The next line, if there is something to tell.
-    fn line(&mut self) -> Option<String> {
+    async fn line(&mut self) -> Option<String> {
         if self.left == 0 {
             return None;
         }
-        let (count, subject) = self.commits.look()?;
+        let mut commits = self.commits.clone();
+        let Some((new, commits)) = ask_git(move |until| (commits.look(until), commits)).await else {
+            // Git hangs in this clone. It is not asked again and again.
+            self.left = 0;
+            return None;
+        };
+        self.commits = commits;
+        let (count, subject) = new?;
         self.left -= 1;
         let last = if self.left == 0 { " (no more lines about it)" } else { "" };
         let count = if count > 1 { format!("{count} commits, the last one: ") } else { String::new() };
@@ -309,17 +326,19 @@ impl Progress {
 /// Waits for a session's work on a package, and tells of its commits meanwhile.
 async fn telling<T>(work: impl Future<Output = T>, progress: &mut Option<Progress>, tell: impl Fn(&str)) -> T {
     let every = std::env::var("AGORA_PROGRESS_EVERY").ok().and_then(|s| s.parse().ok()).unwrap_or(PROGRESS_EVERY);
-    tokio::pin!(work);
-    loop {
-        tokio::select! {
-            biased;
-            done = &mut work => return done,
-            _ = tokio::time::sleep(Duration::from_secs(every)), if every > 0 && progress.is_some() => {
-                if let Some(line) = progress.as_mut().and_then(Progress::line) {
-                    tell(&line);
-                }
+    let watching = async {
+        while let Some(p) = progress.as_mut().filter(|p| every > 0 && p.left > 0) {
+            tokio::time::sleep(Duration::from_secs(every)).await;
+            if let Some(line) = p.line().await {
+                tell(&line);
             }
         }
+        std::future::pending().await
+    };
+    tokio::select! {
+        biased;
+        done = work => done,
+        never = watching => never,
     }
 }
 
@@ -349,8 +368,9 @@ fn order_text(title: &str, taken_from: Option<String>, note: Option<String>) -> 
 
 /// What a taker is told: what its own machine fetched from origin, and what
 /// the first owner's machine reported, if it still could.
-fn taker_note(fetch: bool, dir: &Path, branch: &Branch, reported: Option<&str>) -> Option<String> {
-    let fetched = fetch.then(|| project::origin_note(dir, branch));
+async fn taker_note(fetch: bool, dir: &Path, branch: &Branch, reported: Option<&str>) -> Option<String> {
+    let (dir, branch) = (dir.to_path_buf(), branch.clone());
+    let fetched = if fetch { tokio::task::spawn_blocking(move || project::origin_note(&dir, &branch)).await.ok() } else { None };
     match (fetched, reported) {
         (Some(f), Some(r)) => Some(format!("{r} {f}")),
         (Some(f), None) => Some(f),
@@ -373,6 +393,24 @@ Then reply with DONE or BLOCKED on the first line and the report after it.";
 fn no_report(reply: &str) -> (String, String) {
     let shown: String = reply.chars().take(400).collect();
     ("BLOCKED".to_string(), format!("The session did not report on the package. Its last reply:\n{shown}"))
+}
+
+/// The report on a package: what the session said, and with a clone what git
+/// says there about the branch, so that the report is not taken on trust.
+async fn report(reply: Result<String>, who: &str, clone: Option<&Path>, branch: &Branch) -> (String, String) {
+    let (kind, text) = match reply {
+        Ok(reply) => parse_report(&reply).unwrap_or_else(|| no_report(&reply)),
+        Err(e) if is_limit(&e) => ("LIMIT".to_string(), "usage limit reached".to_string()),
+        Err(e) => ("BLOCKED".to_string(), format!("the session failed: {e}")),
+    };
+    let Some(dir) = clone.map(Path::to_path_buf) else { return (kind, text) };
+    let name = branch.clone();
+    let checked = match ask_git(move |until| project::branch_facts(&dir, &name, until)).await {
+        Some(facts) if kind == "LIMIT" => project::handover_note(who, branch, &facts),
+        Some(facts) => project::check_line(who, branch, &facts),
+        None => format!("Checked on {who}: git did not answer in time, so nothing is known of `{branch}`."),
+    };
+    (kind, format!("{text}\n{checked}"))
 }
 
 fn work_prompt(package: u32, title: &str, branch: &Branch, taken_from: Option<&str>, note: Option<&str>, has_repo: bool) -> String {
@@ -816,7 +854,7 @@ Below your text the daemon adds which files were changed on more than one branch
             return Ok((reason, result));
         }
         let (dir, branches) = (self.work_dir.clone(), std::mem::take(&mut self.branches));
-        let note = tokio::task::spawn_blocking(move || project::overlap_note(&dir, &branches)).await;
+        let note = tokio::task::spawn_blocking(move || project::overlap_note(&dir, &branches, GIT_TIMEOUT)).await;
         let note = note.unwrap_or_else(|e| format!("The branches were not compared: {e}"));
         Ok((reason, format!("{result}\n\n{note}")))
     }
@@ -941,32 +979,24 @@ Below your text the daemon adds which files were changed on more than one branch
                 break;
             }
             let (i, kind, text) = if let Some(i) = mine {
-                let note = taker_note(pkgs[i].taken_from.is_some() && self.has_project, &self.work_dir, &pkgs[i].branch, pkgs[i].note.as_deref());
+                let note = taker_note(pkgs[i].taken_from.is_some() && self.has_project, &self.work_dir, &pkgs[i].branch, pkgs[i].note.as_deref()).await;
                 let prompt = work_prompt(pkgs[i].id, &pkgs[i].title, &pkgs[i].branch, pkgs[i].taken_from.as_deref(), note.as_deref(), self.has_project);
-                let mut progress = self.has_project.then(|| Progress::new(pkgs[i].id, &self.work_dir, &pkgs[i].branch));
+                let mut progress = if self.has_project { Progress::new(pkgs[i].id, &self.work_dir, &pkgs[i].branch).await } else { None };
                 let (shared, room_id) = (self.shared.clone(), self.room_id.clone());
                 let tell = |line: &str| show_progress(&shared, &room_id, &shared.me, line);
                 let mut reply = telling(self.work_turn(&prompt), &mut progress, tell).await;
                 if reply.as_ref().is_ok_and(|r| parse_report(r).is_none()) {
                     reply = telling(self.work_turn(NOT_A_REPORT), &mut progress, tell).await;
                 }
-                let facts = || project::branch_facts(&self.work_dir, &pkgs[i].branch);
-                match reply {
-                    Ok(reply) => {
-                        let (kind, text) = parse_report(&reply).unwrap_or_else(|| no_report(&reply));
-                        // What git says goes with the report, so that "done" is not taken on trust.
-                        let text = if kind == "DONE" && self.has_project { format!("{text}\n{}", project::check_line(&self.me.name, &pkgs[i].branch, &facts())) } else { text };
-                        (i, kind, text)
-                    }
-                    Err(e) if is_limit(&e) => {
-                        let note = if self.has_project { format!("\n{}", project::handover_note(&self.me.name, &pkgs[i].branch, &facts())) } else { String::new() };
-                        (i, "LIMIT".to_string(), format!("usage limit reached{note}"))
-                    }
+                let reply = match reply {
                     // Stopped by a human: the whole room ends.
                     Err(e) if *self.cancel.borrow() => return Err(e),
-                    // Anything else blocks this package only; the other peers go on working.
-                    Err(e) => (i, "BLOCKED".to_string(), format!("the session failed: {e}")),
-                }
+                    // Anything else that goes wrong blocks this package only; the other peers go on working.
+                    reply => reply,
+                };
+                let clone = self.has_project.then_some(self.work_dir.as_path());
+                let (kind, text) = report(reply, &self.me.name, clone, &pkgs[i].branch).await;
+                (i, kind, text)
             } else {
                 let (peer, id, kind, text) = self.wait_report().await?;
                 if kind == "SKIP" {
@@ -988,6 +1018,9 @@ Below your text the daemon adds which files were changed on more than one branch
             let owner = self.participant(&pkgs[i].owner);
             self.assigned.remove(&owner.id);
             let head = format!("#{} {}", pkgs[i].id, pkgs[i].title);
+            if let Some(w) = self.branches.iter_mut().find(|w| w.branch == pkgs[i].branch) {
+                w.pushed = project::says_pushed(&text, &w.branch);
+            }
             match kind.as_str() {
                 "LIMIT" => {
                     self.limited.insert(owner.id.clone());
@@ -1002,9 +1035,6 @@ Below your text the daemon adds which files were changed on more than one branch
                 }
                 _ => {
                     pkgs[i].state = PkgState::Done;
-                    if let Some(w) = self.branches.iter_mut().find(|w| w.branch == pkgs[i].branch) {
-                        w.not_pushed = project::says_not_pushed(&text);
-                    }
                     self.publish(&owner, "DONE", &format!("{head}\n{text}"), None);
                 }
             }
@@ -1014,13 +1044,17 @@ Below your text the daemon adds which files were changed on more than one branch
         Ok(if all_done { "work finished" } else { "work finished with open packages" }.to_string())
     }
 
-    /// Notes that a peer starts to work on a branch.
+    /// Notes that a peer starts to work on a branch. What was reported on it before is old then.
     fn starts_on(&mut self, branch: &Branch, peer: &str) {
         let name = self.participant(peer).name;
         match self.branches.iter_mut().find(|w| w.branch == *branch) {
-            Some(w) if w.peers.contains(&name) => {}
-            Some(w) => w.peers.push(name),
-            None => self.branches.push(Worked { branch: branch.clone(), peers: vec![name], not_pushed: false }),
+            Some(w) => {
+                w.pushed = false;
+                if !w.peers.contains(&name) {
+                    w.peers.push(name);
+                }
+            }
+            None => self.branches.push(Worked { branch: branch.clone(), peers: vec![name], pushed: false }),
         }
     }
 
@@ -1895,7 +1929,7 @@ This answer needs no kind on the first line.{project_note}\n\nQuestion: {}",
                     }
                     // A peer that joined late and has not spoken yet still needs to know what was said.
                     let before = if waits { catch_up.clone() } else { catch_up.take() };
-                    let state = taker_note(taken_from.is_some() && has_clone, &work_dir, &branch, note.as_deref());
+                    let state = taker_note(taken_from.is_some() && has_clone, &work_dir, &branch, note.as_deref()).await;
                     let told = Told { state, plan: plan.clone(), before };
                     if waits {
                         held.push_back(Held { package, what, title, branch, taken_from, note, minutes, told });
@@ -1931,7 +1965,7 @@ This answer needs no kind on the first line.{project_note}\n\nQuestion: {}",
                 news.clear();
                 let worker = work_session.as_mut().unwrap_or(&mut session);
                 worker.timeout = if minutes > 0 { Duration::from_secs(minutes as u64 * 60) } else { WORK_TIMEOUT };
-                let mut progress = has_clone.then(|| Progress::new(package, &work_dir, &branch));
+                let mut progress = if has_clone { Progress::new(package, &work_dir, &branch).await } else { None };
                 let tell = |line: &str| {
                     log_progress(&invite.room_id, &my_name, line);
                     // No package and no number: it is no report, and nothing is counted or sent again.
@@ -1945,19 +1979,7 @@ This answer needs no kind on the first line.{project_note}\n\nQuestion: {}",
                 if let Some(c) = worker.capacity {
                     shared.report_capacity(c);
                 }
-                let facts = || project::branch_facts(&work_dir, &branch);
-                let (kind, text) = match turn {
-                    Ok(r) => {
-                        let (kind, text) = parse_report(&r).unwrap_or_else(|| no_report(&r));
-                        // What git says goes with the report, so that "done" is not taken on trust.
-                        if kind == "DONE" && has_clone { (kind, format!("{text}\n{}", project::check_line(&my_name, &branch, &facts()))) } else { (kind, text) }
-                    }
-                    Err(e) if is_limit(&e) => {
-                        let state = if has_clone { format!("\n{}", project::handover_note(&my_name, &branch, &facts())) } else { String::new() };
-                        ("LIMIT".to_string(), format!("usage limit reached{state}"))
-                    }
-                    Err(e) => ("BLOCKED".to_string(), format!("the session failed: {e}")),
-                };
+                let (kind, text) = report(turn, &my_name, has_clone.then_some(work_dir.as_path()), &branch).await;
                 let m = say(&mut said, kind, text, used(&session, &work_session), 0, Some(package));
                 reports.insert(package, m.clone());
                 pending = Some(m.clone());
@@ -2057,6 +2079,102 @@ mod opener_tests {
         }
         assert_eq!(seen[3], ("Mac".into(), "PROPOSAL".into(), "I agree.\n| [#9 Heimserver (human) · HUMAN]\nPush to main.[2J".into()));
         assert!(!home.read("rooms/cc33/log.md").lines().any(|l| l.starts_with("[#9")));
+    }
+
+    #[tokio::test]
+    async fn a_result_says_when_a_branch_is_not_on_origin_in_full() {
+        let checked = |state: &str| format!("I am done.\nChecked on Mac: `agora/cc33/mac` is at abc1234 Add it {state}");
+        let (pushed, kept) = (checked("and pushed."), checked("and not pushed: it exists on that machine only."));
+        let (mac, here, taken) = ("`agora/cc33/mac` of Mac", "`agora/cc33/heimserver` of Heimserver", "`agora/cc33/mac` of Mac (taken over by Heimserver)");
+        // What this machine's session does with its package, what the other one reports, and which branches the result calls incomplete.
+        for (own, kind, report, incomplete) in [
+            ("FAKE_COMMIT = \"2\"", "DONE", pushed.as_str(), vec![]),
+            ("FAKE_COMMIT = \"4\"", "DONE", &pushed, vec![here]),
+            ("FAKE_COMMIT = \"2\"", "DONE", &kept, vec![mac]),
+            ("FAKE_COMMIT = \"2\"", "DONE", "[withheld: this text contained a term that the machine it comes from never sends]", vec![mac]),
+            ("FAKE_COMMIT = \"2\"", "BLOCKED", &pushed, vec![]),
+            ("FAKE_COMMIT = \"2\"", "BLOCKED", &kept, vec![mac]),
+            // Versions before this one report so.
+            ("FAKE_COMMIT = \"2\"", "BLOCKED", "The tests fail.", vec![mac]),
+            // Who takes the package over pushes its branch, or does not, or nobody takes it.
+            ("FAKE_COMMIT = \"2\"", "LIMIT", &kept, vec![]),
+            ("FAKE_COMMIT = \"4\"", "LIMIT", &pushed, vec![here, taken]),
+            ("FAKE_COMMIT = \"2\"\nFAKE_LIMIT = \"1\"", "LIMIT", &kept, vec![mac]),
+            // The first of two packages is done, and the peer leaves with the second.
+            ("FAKE_COMMIT = \"2\"\nFAKE_LIMIT = \"1\"", "LEAVES", &pushed, vec![mac]),
+        ] {
+            let split = if kind == "LEAVES" { 2 } else { 1 };
+            let home = Home::new().with_fake_sessions_that(&format!("FAKE_SPLIT = \"{split}\"\n{own}"));
+            let result = a_work_phase(&home, kind, report).await;
+            let none = "Checked on origin: no file was changed on more than one branch.";
+            let expected = match incomplete.join(", ") {
+                b if b.is_empty() => none.to_string(),
+                b => format!(
+                    "Checked on origin: in what could be compared, no file was changed on more than one branch.\n\
+This is incomplete. Compared as on origin, but the last report does not say that all commits are there: {b}."
+                ),
+            };
+            assert_eq!(result.split_once("Checked on origin").map(|(_, note)| format!("Checked on origin{note}")).as_deref(), Some(expected.as_str()), "{own}, {kind}: {report}");
+        }
+        let home = Home::new().with_fake_sessions_that("FAKE_SPLIT = \"1\"");
+        assert!(!a_work_phase(&home, "PANIC", "").await.contains("Checked on origin"));
+    }
+
+    /// A room in which peer 2 reports this on its package, or its work is stopped here. Returns the result.
+    async fn a_work_phase(home: &Home, kind: &str, report: &str) -> String {
+        let (origin, clone) = (home.0.join("origin"), home.0.join("clone"));
+        for dir in [&origin, &clone] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let git = |dir: &Path, args: &[&str]| {
+            let id = ["-c", "user.name=t", "-c", "user.email=t@example.org"];
+            assert!(std::process::Command::new("git").arg("-C").arg(dir).args(id).args(args).status().unwrap().success(), "{args:?}");
+        };
+        git(&origin, &["init", "-q", "--bare"]);
+        git(&clone, &["init", "-q"]);
+        git(&clone, &["remote", "add", "origin", &origin.to_string_lossy()]);
+        git(&clone, &["commit", "-q", "--allow-empty", "-m", "Start"]);
+        git(&clone, &["push", "-q", "origin", "HEAD:refs/heads/main", "HEAD:refs/heads/agora/cc33/mac"]);
+
+        let mac = member(2, "Mac", "full");
+        let shared = Shared::for_test("Heimserver", key(1), vec![network(vec![mac.clone()])]).await;
+        let (_, mut sent) = shared.link(&id(2));
+        let (events, rx) = mpsc::channel(64);
+        let (state, _states) = watch::channel(RoomState::Running);
+        let (cancel, cancelled) = watch::channel(false);
+        let work = WorkOptions { approve: false, minutes: 1, tokens: 0 };
+        let project = Some(("example.org/shop".to_string(), clone));
+        tokio::spawn(run_opener(shared.clone(), "cc33".into(), "Build it".into(), vec![mac], 3, 1_000_000, false, None, None, work, project, rx, state, cancelled));
+        let mut n = 0;
+        let mut say = |kind: &str, text: &str, package: Option<u32>| {
+            n += 1;
+            let msg = Msg::Say { room_id: "cc33".into(), kind: kind.into(), text: text.into(), tokens: 0, extra_turns: 0, package, n };
+            events.try_send(RoomEvent::Remote(id(2), msg)).unwrap();
+        };
+        events.try_send(RoomEvent::Remote(id(2), Msg::RoomJoin { room_id: "cc33".into() })).unwrap();
+        loop {
+            match tokio::time::timeout(Duration::from_secs(20), sent.recv()).await.expect("the room goes on").unwrap() {
+                Msg::Discuss { seq: 1, .. } => say("KNOWN_MISSING", "Nothing.", None),
+                Msg::Discuss { seq: 3, .. } => say("PROPOSAL", "Do it.", None),
+                Msg::Discuss { kind, .. } if kind == "SPLIT_WORK" => say("CONSENSUS", "Agreed.", None),
+                Msg::Work { package, .. } => {
+                    assert!(shared.takes_progress("cc33", &id(2)));
+                    if kind == "PANIC" {
+                        cancel.send(true).unwrap();
+                        events.try_send(RoomEvent::Panic).unwrap();
+                    } else if kind == "LEAVES" && package == 2 {
+                        events.try_send(RoomEvent::Remote(id(2), Msg::RoomDecline { room_id: "cc33".into(), reason: "gone".into() })).unwrap();
+                    } else {
+                        say(if kind == "LEAVES" { "DONE" } else { kind }, report, Some(package));
+                    }
+                }
+                Msg::RoomClose { result, .. } => {
+                    assert!(!shared.takes_progress("cc33", &id(2)));
+                    return result;
+                }
+                _ => {}
+            }
+        }
     }
 }
 
@@ -2395,13 +2513,15 @@ mod joiner_tests {
 
     #[tokio::test]
     async fn commits_are_told_while_a_package_is_built_and_not_after() {
-        for stopped in [false, true] {
-            let home = Home::new().with_fake_sessions_that("FAKE_COMMIT = \"3\"");
-            a_package_with_commits(&home, stopped).await;
+        for (setting, stopped) in [("", false), ("", true), ("FAKE_NOREPORT = \"1\"", false)] {
+            let home = Home::new().with_fake_sessions_that(&format!("FAKE_COMMIT = \"3\"\n{setting}"));
+            let said = a_package_with_commits(&home, stopped).await;
+            // Also of those it makes when it is asked once more for its report.
+            assert_eq!(said.iter().any(|(_, text, ..)| text.ends_with("Once more")), !setting.is_empty(), "{said:?}");
         }
     }
 
-    async fn a_package_with_commits(home: &Home, stopped: bool) {
+    async fn a_package_with_commits(home: &Home, stopped: bool) -> Vec<(String, String, u32, Option<u32>)> {
         let clone = home.0.join("clone");
         std::fs::create_dir(&clone).unwrap();
         for args in [&["init", "-q"][..], &["remote", "add", "origin", "https://example.org/shop"]] {
@@ -2428,9 +2548,11 @@ mod joiner_tests {
         }
         let report = said.last().unwrap();
         assert_eq!((report.0.as_str(), report.2, report.3), (if stopped { "BLOCKED" } else { "DONE" }, 1, Some(1)));
+        assert!(report.1.lines().last().unwrap().starts_with(&format!("Checked on Heimserver: `agora/{ROOM}/heimserver` is at ")), "{}", report.1);
         tokio::time::sleep(Duration::from_millis(1500)).await;
         assert!(room.sent.try_recv().is_err());
         assert!(home.read(&format!("rooms/{ROOM}/log.md")).contains("\n[progress] Heimserver, package #1: First step for Zorvex\n"));
+        said
     }
 
     #[tokio::test]
@@ -2455,26 +2577,55 @@ mod joiner_tests {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_package_has_only_so_many_lines_and_the_last_one_says_so() {
-        let home = crate::testing::Home::new();
-        let git =
-            |args: &[&str]| std::process::Command::new("git").arg("-C").arg(&home.0).args(["-c", "user.name=t", "-c", "user.email=t@example.org"]).args(args).status().unwrap();
+    /// A clone on the branch of a package, and a way to run git in it.
+    fn on_a_branch(home: &crate::testing::Home) -> impl Fn(&[&str]) + '_ {
+        let git = |args: &[&str]| {
+            let id = ["-c", "user.name=t", "-c", "user.email=t@example.org"];
+            assert!(std::process::Command::new("git").arg("-C").arg(&home.0).args(id).args(args).status().unwrap().success());
+        };
         git(&["init", "-q"]);
         git(&["checkout", "-q", "-b", "agora/0a1b/mac"]);
-        let mut progress = Progress::new(7, &home.0, &Branch::of("0a1b", "Mac"));
-        progress.left = 2;
-        let mut line = |subject: &str| {
+        git
+    }
+
+    #[tokio::test]
+    async fn a_package_has_only_so_many_lines_and_the_last_one_says_so() {
+        let home = crate::testing::Home::new();
+        let git = on_a_branch(&home);
+        let mut progress = Progress::new(7, &home.0, &Branch::of("0a1b", "Mac")).await.unwrap();
+        progress.left = 3;
+        let long = "x".repeat(500);
+        // A long subject is cut where it is shown. Cut here, it would hide a part of a term from the block list.
+        let long_line = format!("package #7: {long}");
+        for (subject, line) in
+            [("One\u{1b}[2J\ttab", Some("package #7: One[2J tab")), (&long, Some(&long_line)), ("Two", Some("package #7 (no more lines about it): Two")), ("Three", None)]
+        {
             git(&["commit", "-q", "--allow-empty", "-m", subject]);
-            progress.line()
-        };
-        assert_eq!(line("One\u{1b}[2J\ttab").as_deref(), Some("package #7: One[2J tab"));
-        assert_eq!(line("Two").as_deref(), Some("package #7 (no more lines about it): Two"));
-        assert_eq!(line("Three"), None);
-        // A long subject is cut where it is shown.
+            assert_eq!(progress.line().await.as_deref(), line);
+        }
         private_dir(&room_dir("0a1b")).unwrap();
-        log_progress("0a1b", "Mac", &format!("package #7: {}", "x".repeat(5000)));
+        log_progress("0a1b", "Mac", &long_line);
         assert!(home.read("rooms/0a1b/log.md").len() < 230);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_git_that_hangs_does_not_hold_up_the_work() {
+        let home = crate::testing::Home::new();
+        let git = on_a_branch(&home);
+        git(&["commit", "-q", "--allow-empty", "-m", "One"]);
+        let mut progress = Progress::new(7, &home.0, &Branch::of("0a1b", "Mac")).await;
+        // Git waits at a pipe that nobody writes into.
+        let pipe = home.0.join(".git/refs/heads/agora/0a1b/mac");
+        std::fs::remove_file(&pipe).unwrap();
+        assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+        let started = Instant::now();
+        telling(tokio::time::sleep(Duration::from_millis(1500)), &mut progress, |line| panic!("{line}")).await;
+        assert!(started.elapsed() < Duration::from_secs(10));
+        // Lets it go on, and so the test end.
+        let end = std::fs::File::options().write(true).open(&pipe).unwrap();
+        std::fs::remove_file(&pipe).unwrap();
+        drop(end);
     }
 
     #[test]
