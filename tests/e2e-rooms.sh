@@ -281,7 +281,7 @@ export FAKE_COMMIT=2; a status >/dev/null; b status >/dev/null; unset FAKE_COMMI
 (cd "$T/repo8kA" && a discuss "Go on from there" --with Heimserver --turns 3 > "$T/out8k2" 2>&1)
 ROOM8K2="$(ls -t "$T/a/rooms" | head -1)"
 goes_on() { git -C "$T/origin8k.git" merge-base --is-ancestor "agora/$ROOM8K/$1" "agora/$ROOM8K2/$1"; }
-check "what an earlier room left unmerged is no change of the next one" 'goes_on mac && goes_on heimserver && grep -q "^Checked on origin: no file was changed on more than one branch\.$" "$T/out8k2"'
+check "what an earlier room left unmerged is no change of the next one" 'goes_on mac && goes_on heimserver && grep -A1 "^Checked on origin: no file was changed on more than one branch\.$" "$T/out8k2" | grep -q "^Not counted: what these branches took over from an earlier room"'
 rm -f "$T/repo8kA/wip.txt" "$T/repo8kB/wip.txt"
 
 # 8l. A package that ends as blocked comes with what git says as well, so the

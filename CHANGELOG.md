@@ -18,7 +18,7 @@ Notes for versions before 0.6.2 are on the [releases page](https://github.com/kn
 - **On Windows a session ends with everything it started.** Only the agent itself was ended, and a command that it was running went on. If the daemon dies, its sessions now end too.
 - A daemon that a command starts no longer ends when that command is stopped with Ctrl-C.
 - `agora demo` could leave a daemon running when it was interrupted while its two peers were still connecting.
-- **Files changed on more than one branch:** a room whose branches start from the unmerged work of an earlier room also named files that nobody had touched in it. What was on the branches of other rooms on origin when the work phase began no longer counts as a change of this room. Where that is in doubt, for example because a branch merged the earlier work with something else, it still counts: rather a file too many than one too few. Only the machine that opens the room needs 0.8.0 for that.
+- **Files changed on more than one branch:** a room whose branches start from the unmerged work of an earlier room also named files that nobody had touched in it. What was on the branches of other rooms on origin when the work phase began no longer counts as a change of this room, and the result says so where it can still conflict. Where that is in doubt, for example because a branch merged the earlier work with something else, it still counts: rather a file too many than one too few. Only the machine that opens the room needs 0.8.0 for that.
 
 ## 0.7.0
 

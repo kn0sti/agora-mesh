@@ -438,9 +438,9 @@ impl std::fmt::Display for Worked {
 /// How many files a result names. It says how many more there are.
 const MAX_OVERLAPS: usize = 20;
 
-/// How many branches of other rooms count, the newest first. Their commits become
-/// arguments of git, and on Windows all of these may have 32,000 characters.
-const MAX_EARLIER: usize = 500;
+/// How many branches of other rooms count, the newest first. In a large repository
+/// each comparison takes the longer the more there are, and the older they are.
+const MAX_EARLIER: usize = 100;
 
 /// The last commits of the branches that other rooms have on origin. Asked before
 /// the work of `room` begins, it is what no session of this room has made. Later
@@ -463,11 +463,19 @@ fn changed_files(dir: &Path, branch: &Branch, other: &Branch, earlier: &[String]
     // A branch that was merged into the main branch already would seem to have changed nothing.
     let main = main_tip(dir, until).filter(|main| git_bytes(dir, &["merge-base", "--is-ancestor", &tip, main], until).is_none());
     let parted = [&tip, &other, main.as_deref().unwrap_or(&other)];
-    let parted_from_all: Vec<&str> = ["merge-base", "--all"].into_iter().chain(parted).chain(earlier.iter().map(String::as_str)).collect();
-    // If there are several such commits, the branch has merged them. A file where it took the side of one of them would then
-    // seem to be as it was, so the earlier work counts as a change of this branch: rather one file too many.
-    let base = git(dir, &parted_from_all, until).filter(|bases| !bases.contains('\n'));
-    let base = base.or_else(|| git(dir, &[&["merge-base"], &parted[..]].concat(), until))?;
+    let mut base = git(dir, &[&["merge-base"], &parted[..]].concat(), until)?;
+    if !earlier.is_empty() {
+        let parted_from_all: Vec<&str> = ["merge-base", "--all"].into_iter().chain(parted).chain(earlier.iter().map(String::as_str)).collect();
+        let last = git(dir, &parted_from_all, until)?;
+        let since = format!("{last}..{tip}");
+        let commits = |which: &[&str]| git(dir, &[&["rev-list", "--count"], which, &[&since]].concat(), until);
+        // If there are several such commits, or a commit since then does not build on it, the branch has merged them. A file where
+        // it took the side of one of them would then seem to be as it was, so the earlier work counts as a change of this branch:
+        // rather one file too many.
+        if !last.contains('\n') && commits(&[])? == commits(&["--ancestry-path"])? {
+            base = last;
+        }
+    }
     // A renamed file counts under both names: a change to the old one by somebody else is in its way.
     let names = git_bytes(dir, &["diff-tree", "-r", "-z", "--name-only", "--no-renames", &base, &tip, "--"], until)?;
     Some(names.split(|b| *b == 0).filter(|n| !n.is_empty()).map(<[u8]>::to_vec).collect())
@@ -482,19 +490,30 @@ pub fn overlap_note(dir: &Path, branches: &[Worked], earlier: &[String], limit: 
     let until = Instant::now() + limit;
     let (there, mut missing): (Vec<_>, Vec<_>) = branches.iter().partition(|b| fetch(dir, &b.branch, until));
     // Two at a time: with a third one that holds the work of the first, the first would seem to have changed nothing.
-    let mut changed: BTreeMap<Vec<u8>, BTreeSet<usize>> = BTreeMap::new();
-    let mut compared = false;
+    let mut both: BTreeMap<(usize, usize), BTreeSet<Vec<u8>>> = BTreeMap::new();
+    let mut left_out = false;
     let until = Instant::now() + limit;
-    for (i, a) in there.iter().enumerate() {
-        for (j, b) in there.iter().enumerate().skip(i + 1) {
-            let (Some(by_a), Some(by_b)) = (changed_files(dir, &a.branch, &b.branch, earlier, until), changed_files(dir, &b.branch, &a.branch, earlier, until)) else {
-                missing.extend([*a, *b]);
-                continue;
-            };
-            compared = true;
-            for file in by_a.intersection(&by_b) {
-                changed.entry(file.clone()).or_default().extend([i, j]);
+    // First without the earlier work: in a large repository there may not be time enough to compare with it, and then this answer stands.
+    for earlier in std::iter::once(&[][..]).chain((!earlier.is_empty()).then_some(earlier)) {
+        for (i, a) in there.iter().enumerate() {
+            for (j, b) in there.iter().enumerate().skip(i + 1) {
+                let (Some(by_a), Some(by_b)) = (changed_files(dir, &a.branch, &b.branch, earlier, until), changed_files(dir, &b.branch, &a.branch, earlier, until)) else {
+                    if !both.contains_key(&(i, j)) {
+                        missing.extend([*a, *b]);
+                    }
+                    continue;
+                };
+                let files: BTreeSet<_> = by_a.intersection(&by_b).cloned().collect();
+                left_out |= both.get(&(i, j)).is_some_and(|before| !before.is_subset(&files));
+                both.insert((i, j), files);
             }
+        }
+    }
+    let compared = !both.is_empty();
+    let mut changed: BTreeMap<Vec<u8>, BTreeSet<usize>> = BTreeMap::new();
+    for ((i, j), files) in both {
+        for file in files {
+            changed.entry(file).or_default().extend([i, j]);
         }
     }
     let partly: Vec<&Worked> = there.iter().copied().filter(|b| !b.pushed).collect();
@@ -514,6 +533,9 @@ pub fn overlap_note(dir: &Path, branches: &[Worked], earlier: &[String], limit: 
     }
     if changed.len() > MAX_OVERLAPS {
         note.push_str(&format!("\n- and {} more", changed.len() - MAX_OVERLAPS));
+    }
+    if left_out {
+        note.push_str("\nNot counted: what these branches took over from an earlier room and nobody has merged. It can still conflict.");
     }
     let list = |branches: &[&Worked]| branches.iter().map(|b| format!("`{}` of {b}", b.branch)).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>().join(", ");
     if !missing.is_empty() {
@@ -927,6 +949,8 @@ This is incomplete. Compared as on origin, but the last report does not say that
     }
 
     const NONE: &str = "Checked on origin: no file was changed on more than one branch.";
+    const NONE_IN_THIS_ROOM: &str = "Checked on origin: no file was changed on more than one branch.\n\
+Not counted: what these branches took over from an earlier room and nobody has merged. It can still conflict.";
 
     fn files_in(note: &str) -> Vec<&str> {
         note.lines().filter_map(|l| l.strip_prefix("- ")).collect()
@@ -938,9 +962,11 @@ This is incomplete. Compared as on origin, but the last report does not say that
         let note = |branches: &[Worked], earlier: &[String]| super::overlap_note(&clone, branches, earlier, GIT_TIMEOUT);
         // Each goes on from its own branch of the earlier room, and changes nothing.
         let [mac, laptop] = ["Mac", "Laptop"].map(|peer| work_of(&origin, peer, &format!("agora/1111/{}", peer.to_lowercase()), &[]));
-        assert_eq!(note(&[mac.clone(), laptop.clone()], &earlier), NONE);
-        // As it was up to 0.7.0, and still is if nothing is known of earlier rooms.
-        assert_eq!(files_in(&note(&[mac.clone(), laptop.clone()], &[])), ["\"shared\": Mac, Laptop"]);
+        assert_eq!(note(&[mac.clone(), laptop.clone()], &earlier), NONE_IN_THIS_ROOM);
+        // As it was up to 0.7.0, and still is if nothing is known of earlier rooms, or git has no answer about them in time.
+        for unknown in [vec![], vec!["1".repeat(40)]] {
+            assert_eq!(files_in(&note(&[mac.clone(), laptop.clone()], &unknown)), ["\"shared\": Mac, Laptop"]);
+        }
         // It takes nothing from the peers, so the version of a peer makes no difference. This is one whose report says nothing of its branch.
         let old = Worked { pushed: false, ..laptop.clone() };
         let with_old = note(&[mac, old], &earlier);
@@ -991,8 +1017,8 @@ This is incomplete. Compared as on origin, but the last report does not say that
         fetch_all(&clone);
         assert_eq!(files_in(&note(&both, &earlier)), ["\"new\": Mac, Laptop"]);
         // Asked only now, git would take that for earlier work. This is why it is asked before.
-        assert_eq!(note(&both, &earlier_work(&clone, "0a1b", GIT_TIMEOUT)), NONE);
-        assert_eq!(note(&later, &before_later), NONE);
+        assert_eq!(note(&both, &earlier_work(&clone, "0a1b", GIT_TIMEOUT)), NONE_IN_THIS_ROOM);
+        assert_eq!(note(&later, &before_later), NONE_IN_THIS_ROOM);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -1023,6 +1049,21 @@ This is incomplete. Compared as on origin, but the last report does not say that
             let changes = work_of(&origin, other, &others, &[("shared", Some("more"))]);
             assert_eq!(files_in(&note(&[merges, changes])), [format!("\"shared\": {one}, {other}")]);
         }
+
+        // Mac changes the file first, then merges its earlier branch and takes the side of that, or the other way round.
+        let laptop = work_of(&origin, "Laptop", "main~2", &[("shared", Some("Laptop again"))]);
+        for change in [Some("Mac again"), None] {
+            let mac = work_of(&origin, "Mac", "main~2", &[("shared", change)]);
+            merge(&mac.branch.to_string(), &["-s", "ours"], "agora/1111/mac");
+            git(&origin, &["checkout", "-q", "agora/1111/mac", "--", "shared"]);
+            commit(&origin, "The earlier one", &[]);
+            assert_eq!(files_in(&note(&[mac, laptop.clone()])), ["\"shared\": Mac, Laptop"]);
+        }
+        work_of(&origin, "Mac", "main~2", &[("shared", Some("Mac again"))]);
+        git(&origin, &["checkout", "-q", "-b", "mine"]);
+        let mac = work_of(&origin, "Mac", "agora/1111/mac", &[]);
+        merge(&mac.branch.to_string(), &["-X", "ours"], "mine");
+        assert_eq!(files_in(&note(&[mac, laptop])), ["\"shared\": Mac, Laptop"]);
         let _ = std::fs::remove_dir_all(root);
     }
 
