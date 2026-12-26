@@ -5,13 +5,17 @@
 //! stand-ins: this binary, started in place of `claude`, answers from a script.
 //! Nothing outside a temporary directory is read or changed.
 
+use std::fs::TryLockError;
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
+
+use crate::state::append_private;
 
 /// Set for a session that is a scripted agent; its value is the agent's name.
 const AGENT: &str = "AGORA_DEMO_AGENT";
@@ -28,6 +32,9 @@ const TEST: &str = "from service import ROUTES\n\n\ndef test_health():\n    asse
 
 /// The directory to remove when the demo ends, also after Ctrl-C.
 static WORKDIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// Set once the demo was interrupted. Another thread ends it then.
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
 /// True if this process was started by a demo daemon in place of `claude`.
 pub fn is_agent() -> bool {
@@ -155,6 +162,8 @@ impl Peer {
     }
 
     fn command(&self) -> Result<Command> {
+        // It would start a daemon that was stopped just now.
+        wait_if_interrupted();
         let exe = std::env::current_exe()?;
         let mut cmd = Command::new(&exe);
         cmd.env("AGORA_HOME", &self.home)
@@ -235,6 +244,29 @@ impl Drop for Cleanup<'_> {
     }
 }
 
+fn wait_if_interrupted() {
+    while INTERRUPTED.load(SeqCst) {
+        std::thread::park();
+    }
+}
+
+/// Ends the daemon of `home` for good. A command that was running when the demo was interrupted
+/// can have started one that `agora stop` does not find yet.
+fn end_daemon(exe: &Path, home: &Path) {
+    let until = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < until {
+        let _ = Command::new(exe).arg("stop").env("AGORA_HOME", home).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        // Not even set up yet.
+        let Ok(lock) = append_private(&home.join("daemon.lock")) else { return };
+        if !matches!(lock.try_lock(), Err(TryLockError::WouldBlock)) {
+            // None runs now, and one that starts from here on ends without this file.
+            let _ = std::fs::remove_file(home.join("state.json"));
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// Stops the demo's daemons on Ctrl-C or when the terminal is closed, so that none is left running.
 fn on_interrupt(homes: Vec<PathBuf>, exe: PathBuf) {
     std::thread::spawn(move || {
@@ -246,9 +278,8 @@ fn on_interrupt(homes: Vec<PathBuf>, exe: PathBuf) {
             }
         };
         if rt.block_on(interrupted) {
-            for home in homes {
-                let _ = Command::new(&exe).arg("stop").env("AGORA_HOME", home).stdout(Stdio::null()).stderr(Stdio::null()).status();
-            }
+            INTERRUPTED.store(true, SeqCst);
+            homes.iter().for_each(|home| end_daemon(&exe, home));
             remove_workdir();
             std::process::exit(130);
         }
@@ -273,6 +304,7 @@ pub fn run(fast: bool, keep: bool) -> Result<()> {
     on_interrupt(peers.iter().map(|p| p.home.clone()).collect(), std::env::current_exe()?);
     let cleanup = Cleanup { peers: &peers, keep };
     let result = play(&peers, &root, &style, fast);
+    wait_if_interrupted();
     if let Err(e) = &result {
         eprintln!("\nThe demo stopped: {e}");
         for p in &peers {

@@ -48,5 +48,18 @@ for signal in INT HUP; do
   kill -9 "$pid" 2>/dev/null
 done
 
-if [ "$fail" != 0 ]; then echo "--- out"; tail -30 "$T/out"; echo "--- out2"; tail -15 "$T/out2"; fi
+# While the two daemons are being started. As from a terminal, the signal goes to all that the demo started.
+for signal in INT HUP; do
+  set -m; run demo > "$T/out3" 2>&1 & pid=$!; set +m
+  wait_for 20 'grep -q "\[1/4\]" "$T/out3"'; sleep 1.5
+  check "a demo has just begun" '! grep -q "\[2/4\]" "$T/out3"'
+  kill "-$signal" -- "-$pid"
+  check "SIG$signal ends it too" 'wait_for 30 "! kill -0 $pid 2>/dev/null" && wait_for 10 "[ -z \"\$(ls -A \"$T/tmp\")\" ]"'
+  # One that was just starting needs a moment until it can be seen, or until it gives up.
+  sleep 3
+  check "and no daemon was started after that" '[ "$(daemons)" = 0 ]'
+  kill -9 -- "-$pid" 2>/dev/null
+done
+
+if [ "$fail" != 0 ]; then echo "--- out"; tail -30 "$T/out"; echo "--- out2"; tail -15 "$T/out2"; echo "--- out3"; tail -15 "$T/out3"; fi
 exit $fail
