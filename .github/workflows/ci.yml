@@ -6,6 +6,14 @@ on:
   workflow_dispatch:
   workflow_call:
 jobs:
+  released:
+    # The launcher on main downloads the version that plugin.json names there. This says so if that
+    # version has no files. On main only: a release branch names its version before the files exist.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash tests/check-release.sh
   linux:
     runs-on: ubuntu-22.04
     steps:

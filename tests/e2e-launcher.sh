@@ -69,5 +69,20 @@ at_once=0
 for p in "${pids[@]}"; do wait "$p" || at_once=1; done
 check "four first calls at once all run" '[ "$at_once" = 0 ] && [ "$(find "$T/data at once" -type f)" = "$T/data at once/bin/$V/agora" ]'
 
+# What CI asks on main: whether the version there has files to download.
+published() { # release, exit code, what it says
+  out="$(AGORA_RELEASE_BASE="$2" "$BASH" "$REPO/tests/check-release.sh" 2>&1)"; rc=$?
+  want="$3" says="$4"
+  check "the check of a release: $1" '[ "$rc" = "$want" ] && echo "$out" | grep -q "$says"'
+}
+all="$T/releases/all/v$V"; mkdir -p "$all"
+for n in 1 2 3 4 5 6 7; do echo "$n" >"$all/agora-$n"; echo "$HASH  agora-$n"; done >"$all/SHA256SUMS"
+published "all files are there" "$URL/all" 0 "Version $V is published with all 7 files"
+rm "$all/agora-5"
+published "a file is missing" "$URL/all" 1 "agora-5 is listed and not there"
+published "the list is too short" "$URL/good" 1 "lists 2 files instead of 7"
+published "there is no release" "$URL/nothing" 1 "it has no SHA256SUMS"
+published "nobody answers, which is not the same" "$DEAD" 2 "Not known whether"
+
 if [ "$fail" = 0 ]; then echo "ALL PASSED"; else echo "SOME FAILED"; fi
 exit "$fail"

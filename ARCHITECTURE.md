@@ -391,7 +391,7 @@ The repository is itself the plugin and its marketplace.
 
 Nothing is written into the user's `CLAUDE.md`. Monitors are an experimental Claude Code feature and run in interactive sessions only. Channels are not used because they need an MCP server.
 
-Releases: a tag `vX.Y.Z` makes `.github/workflows/release.yml` build the binary for seven targets, write `SHA256SUMS` and publish a GitHub release; the tag, `Cargo.toml` and `plugin.json` must carry the same version.
+Releases ([how to make one](CONTRIBUTING.md#releases)): a tag `vX.Y.Z` makes `.github/workflows/release.yml` build the binary for seven targets, write `SHA256SUMS` and publish a GitHub release; the tag, `Cargo.toml` and `plugin.json` must carry the same version. The launcher on `main` downloads the version `main` names, so `main` gets a version only after its release, and CI checks on `main` that the files are there (`tests/check-release.sh`).
 
 Verified: `claude plugin validate` passes; the launchers against a local stand-in for a release (download, reuse, tampered binary refused, missing checksum refused), as part of CI on Linux, macOS and Windows, there in Git Bash with the hook and in Windows PowerShell 5.1, which also downloads a published release once; the release workflow built all seven binaries for `v0.1.0` and `v0.2.0`; the plugin installs from the marketplace, and a session then finds `agora`, which downloads the released binary and runs it. The plugin adds about 130 tokens to every session. Not verified: the hook and the monitor in an interactive session, and every binary except the one for macOS on x64.
 

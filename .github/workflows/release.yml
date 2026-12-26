@@ -28,30 +28,36 @@ jobs:
       fail-fast: true
       matrix:
         include:
-          - {target: x86_64-apple-darwin,         os: macos-latest,      musl: false, ext: ""}
-          - {target: aarch64-apple-darwin,        os: macos-latest,      musl: false, ext: ""}
-          - {target: x86_64-unknown-linux-gnu,    os: ubuntu-22.04,      musl: false, ext: ""}
-          - {target: aarch64-unknown-linux-gnu,   os: ubuntu-22.04-arm,  musl: false, ext: ""}
-          - {target: x86_64-unknown-linux-musl,   os: ubuntu-22.04,      musl: true,  ext: ""}
-          - {target: aarch64-unknown-linux-musl,  os: ubuntu-22.04-arm,  musl: true,  ext: ""}
-          - {target: x86_64-pc-windows-msvc,      os: windows-latest,    musl: false, ext: ".exe"}
+          # Both in one job: at night GitHub often has no free Mac, and each job would wait for one.
+          - {targets: "x86_64-apple-darwin,aarch64-apple-darwin", os: macos-latest, musl: false, ext: ""}
+          - {targets: x86_64-unknown-linux-gnu,    os: ubuntu-22.04,      musl: false, ext: ""}
+          - {targets: aarch64-unknown-linux-gnu,   os: ubuntu-22.04-arm,  musl: false, ext: ""}
+          - {targets: x86_64-unknown-linux-musl,   os: ubuntu-22.04,      musl: true,  ext: ""}
+          - {targets: aarch64-unknown-linux-musl,  os: ubuntu-22.04-arm,  musl: true,  ext: ""}
+          - {targets: x86_64-pc-windows-msvc,      os: windows-latest,    musl: false, ext: ".exe"}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.targets }}
       - if: matrix.musl
         run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - run: cargo build --release --target ${{ matrix.target }}
-      - name: stage asset
+      - name: build and stage
         shell: bash
+        env:
+          TARGETS: ${{ matrix.targets }}
+          EXT: ${{ matrix.ext }}
         run: |
           mkdir -p dist
-          cp "target/${{ matrix.target }}/release/agora${{ matrix.ext }}" "dist/agora-${{ matrix.target }}${{ matrix.ext }}"
+          for target in ${TARGETS//,/ }; do
+            cargo build --release --target "$target"
+            cp "target/$target/release/agora$EXT" "dist/agora-$target$EXT"
+          done
       - uses: actions/upload-artifact@v4
         with:
-          name: agora-${{ matrix.target }}
+          # The names of the files are what counts; this one only has to differ from job to job.
+          name: agora-${{ strategy.job-index }}
           path: dist/*
           if-no-files-found: error
   publish:
