@@ -4,6 +4,8 @@ mod control;
 mod daemon;
 mod demo;
 mod harness;
+#[cfg(windows)]
+mod job;
 mod members;
 mod memory;
 mod project;

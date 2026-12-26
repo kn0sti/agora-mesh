@@ -60,6 +60,9 @@ pub struct Session {
     /// The entry with this session's ID in the environment of all that came from it.
     #[cfg(unix)]
     mark: String,
+    /// None if the system did not allow it.
+    #[cfg(windows)]
+    job: Option<crate::job::Job>,
     cancel: Stopped,
     /// Set once the process was killed; its output can no longer be trusted.
     dead: bool,
@@ -396,12 +399,20 @@ impl Session {
         #[cfg(unix)]
         cmd.process_group(0).env(SESSION_ID, &id);
         let mut child = cmd.current_dir(dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(stderr).kill_on_drop(true).spawn()?;
+        // Before anything else: what the process starts until then is not in the job.
+        #[cfg(windows)]
+        let job = child.raw_handle().and_then(|process| {
+            let job = crate::job::Job::of(process);
+            job.inspect_err(|e| eprintln!("warning: a session was started whose commands do not end with it: {e}")).ok()
+        });
         let stdin = child.stdin.take().ok_or_else(|| anyhow!("no stdin"))?;
         let stdout = child.stdout.take().ok_or_else(|| anyhow!("no stdout"))?;
         Ok(Session {
             child,
             #[cfg(unix)]
             mark: format!("{SESSION_ID}={id}"),
+            #[cfg(windows)]
+            job,
             cancel,
             dead: false,
             stdin,
@@ -485,6 +496,10 @@ impl Session {
         #[cfg(unix)]
         if let Some(pid) = self.child.id() {
             end(pid as i32, &self.mark);
+        }
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            job.end();
         }
         let _ = self.child.start_kill();
         self.dead = true;
@@ -1012,7 +1027,7 @@ mod tests {
     }
 
     /// Which of the files grow, within a time in which each process that writes one does it several times.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn growing(home: &crate::testing::Home, files: &[&'static str], within: Duration) -> Vec<&'static str> {
         let written = || files.iter().map(|file| home.read(file).len()).collect::<Vec<_>>();
         let before = written();
@@ -1064,6 +1079,43 @@ mod tests {
         assert_eq!(growing(&home, &all, half_a_second), others);
         drop(two);
         assert_eq!(growing(&home, &all, half_a_second), others[1..]);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_session_ends_with_all_that_came_from_it_and_with_nothing_else() {
+        let home = crate::testing::Home::new();
+        // Writes a line about every second, for a minute at most. `ping` is there to wait: `timeout` needs a console.
+        std::fs::write(home.0.join("write.cmd"), "@echo off\r\nfor /l %%i in (1,1,60) do (echo x>>%1& ping -n 2 127.0.0.1 >nul)\r\n").unwrap();
+        // The one in the middle ends at once, so the grandchild has lost its parent.
+        std::fs::write(home.0.join("agent.cmd"), "@echo off\r\ncmd /c start /b cmd /c .\\write.cmd %1\r\nping -n 60 127.0.0.1 >nul\r\n").unwrap();
+        let start = |name: &str| {
+            let mut cmd = Command::new("cmd");
+            cmd.args(["/c", ".\\agent.cmd", name]);
+            Session::spawn(cmd, &home.0, never(), Stdio::null()).unwrap()
+        };
+        let (mut one, mut two) = (start("one"), start("two"));
+        let mut other = std::process::Command::new("cmd");
+        other.args(["/c", ".\\write.cmd", "other"]).current_dir(&home.0).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let mut other = other.spawn().unwrap();
+        let all = ["one", "two", "other"];
+        let a_while = Duration::from_secs(4);
+        for _ in 0..200 {
+            if all.iter().all(|file| !home.read(file).is_empty()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(growing(&home, &all, a_while), all);
+        one.kill();
+        assert_eq!(growing(&home, &all, a_while), ["two", "other"]);
+        // As when the daemon dies: nobody ends the job, but its handle is closed.
+        two.job = None;
+        assert_eq!(growing(&home, &all, a_while), ["other"]);
+        assert!(other.try_wait().unwrap().is_none(), "a process that is none of the session's was ended");
+        // Its `ping` ends by itself within a second.
+        other.kill().unwrap();
+        other.wait().unwrap();
     }
 
     #[test]
