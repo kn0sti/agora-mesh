@@ -134,6 +134,18 @@ try {
     Check 'the hook starts the daemon' ($null -ne $daemon)
     Launch 'Git Bash' $data $dead 'stop'
 
+    # Commands that are called at the same time start one daemon, so that `agora stop` reaches it.
+    [IO.File]::WriteAllText("$t\at once.sh", (@(
+        'started() { grep -c "agora daemon running" "$AGORA_HOME/daemon.log"; }'
+        'before=$(started)'
+        'for i in 1 2 3 4 5 6; do agora status > "$AGORA_HOME/at-once-$i" 2>&1 & done; wait; sleep 1'
+        'echo "started $(( $(started) - before )), answered $(grep -l Test "$AGORA_HOME"/at-once-* | wc -l)"'
+    ) -join "`n") + "`n")
+    $script:out = (& $bash "$t\at once.sh" 2>&1 | ForEach-Object { "$_" }) -join "`n"
+    Check 'six commands at once start one daemon, and each has its answer' ($out -match 'started 1, answered 6\b')
+    if (Test-Path "$data\daemon.json") { $daemon = Get-Process -Id (Get-Content -Raw "$data\daemon.json" | ConvertFrom-Json).pid -ErrorAction SilentlyContinue }
+    Launch 'Git Bash' $data $dead 'stop'
+
     # The real thing once: GitHub's redirect, TLS and content type. 0.6.0 is a published release.
     Copy-Item -Recurse "$t\plugin" "$t\plugin 0.6.0"
     $manifest = "$t\plugin 0.6.0\.claude-plugin\plugin.json"

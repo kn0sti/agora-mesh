@@ -112,7 +112,8 @@ pub fn private_home() -> Result<()> {
 /// Opens a file to add to it; a new one can be read by its owner only.
 pub fn append_private(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
-    options.create(true).append(true);
+    // Windows locks a file (`daemon.lock`) only for one who may read it or write all of it.
+    options.create(true).append(true).read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
