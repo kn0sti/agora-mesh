@@ -27,8 +27,8 @@ pub enum Found<T> {
     Unknown,
 }
 
-/// How git ended.
-enum Answer {
+/// How git, or another program, ended.
+pub enum Answer {
     /// It succeeded, with this output.
     Yes(Vec<u8>),
     /// It did not, with this exit code; without one it could not be started, or was killed.
@@ -39,13 +39,18 @@ enum Answer {
 
 /// Runs git until `until` at most. It never asks for a password.
 fn ask(dir: &Path, args: &[&str], until: Instant) -> Answer {
+    let mut git = Command::new("git");
+    git.arg("-C").arg(dir).args(args).env("GIT_TERMINAL_PROMPT", "0");
+    output(git, until)
+}
+
+/// Runs any program until `until` at most.
+pub fn output(mut program: Command, until: Instant) -> Answer {
     let left = || until.checked_duration_since(Instant::now());
     if left().is_none() {
         return Answer::Late;
     }
-    let mut git = Command::new("git");
-    git.arg("-C").arg(dir).args(args).env("GIT_TERMINAL_PROMPT", "0").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
-    let Ok(mut child) = git.spawn() else { return Answer::No(None) };
+    let Ok(mut child) = program.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else { return Answer::No(None) };
     let mut stdout = child.stdout.take().expect("it is piped");
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {

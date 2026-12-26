@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
@@ -14,6 +14,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::watch;
 
 use crate::harness::{self, Profile};
+use crate::project;
 use crate::proto::{self, Capacity};
 use crate::state::{append_private, home, private_dir};
 
@@ -207,12 +208,15 @@ fn processes() -> Vec<Process> {
 #[cfg(unix)]
 fn processes_from_ps() -> Vec<Process> {
     // Each with an `-o` of its own: on a Mac all that follows the first "=" is a header.
-    let ps = std::process::Command::new("ps").args(["-A", "-o", "pid=", "-o", "ppid=", "-o", "pgid="]).stdin(Stdio::null()).stderr(Stdio::null()).output();
+    let mut ps = std::process::Command::new("ps");
+    ps.args(["-A", "-o", "pid=", "-o", "ppid=", "-o", "pgid="]);
+    // Without an answer the session is ended with its own group only, but it is ended.
+    let project::Answer::Yes(out) = project::output(ps, Instant::now() + Duration::from_secs(2)) else { return vec![] };
     let line = |l: &str| {
         let mut numbers = l.split_whitespace().map(str::parse);
         Some((numbers.next()?.ok()?, numbers.next()?.ok()?, numbers.next()?.ok()?))
     };
-    ps.map(|out| String::from_utf8_lossy(&out.stdout).lines().filter_map(line).collect()).unwrap_or_default()
+    String::from_utf8_lossy(&out).lines().filter_map(line).collect()
 }
 
 /// Ends the process `root`, which leads a process group, and all that came from
@@ -252,8 +256,9 @@ fn end(root: i32) {
             break;
         }
     }
-    groups.iter().for_each(|group| send(-group, SIGKILL));
-    found.iter().for_each(|pid| send(*pid, SIGKILL));
+    // The last first: the system wakes a stopped group when the parent of its leader is gone.
+    groups.iter().rev().for_each(|group| send(-group, SIGKILL));
+    found.iter().rev().for_each(|pid| send(*pid, SIGKILL));
 }
 
 impl Session {
@@ -937,6 +942,41 @@ mod tests {
         }
         end(pid);
         assert!(!child.wait().unwrap().success());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_session_ends_with_all_that_came_from_it_and_with_nothing_else() {
+        use std::os::unix::process::CommandExt;
+        let home = crate::testing::Home::new();
+        // A name that looks like the fields after it. With `set -m` every command in the background gets a group of its own.
+        // The system hangs up on a stopped group that is left alone, which must not be what ends them.
+        // None writes for longer than a minute, also if this test fails.
+        let script = r#"set -m; trap "" HUP
+            ln -s "$(command -v bash)" "a) R 1 1 (b"
+            export WRITE='for i in {1..1200}; do echo >> $0; sleep 0.05; done'
+            "./a) R 1 1 (b" -c 'set -m; bash -c "$WRITE" grandchild & eval "$WRITE"' child &
+            eval "$WRITE""#;
+        let mut root = std::process::Command::new("bash");
+        root.args(["-c", script, "root"]).current_dir(&home.0).process_group(0).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let mut root = root.spawn().unwrap();
+        let mut other = std::process::Command::new("sleep").arg("60").process_group(0).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let written = || ["root", "child", "grandchild"].map(|file| home.read(file).len());
+        for _ in 0..200 {
+            if !written().contains(&0) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!written().contains(&0), "{:?}", written());
+        end(root.id() as i32);
+        assert!(!root.wait().unwrap().success());
+        let before = written();
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(written(), before);
+        assert!(other.try_wait().unwrap().is_none(), "a process that is none of the session's was ended");
+        other.kill().unwrap();
+        other.wait().unwrap();
     }
 
     #[test]

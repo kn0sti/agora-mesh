@@ -13,7 +13,7 @@ b() { AGORA_HOME="$T/b" "$BIN" "$@"; }
 fail=0
 check() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; fail=1; fi; }
 wait_for() { for _ in $(seq 1 "$1"); do eval "$2" && return 0; sleep 1; done; return 1; }
-cleanup() { a stop >/dev/null 2>&1; b stop >/dev/null 2>&1; rm -rf "$T"; }
+cleanup() { for m in a b c; do AGORA_HOME="$T/$m" "$BIN" stop >/dev/null 2>&1; done; rm -rf "$T"; }
 trap cleanup EXIT
 both_online() { wait_for 90 'a status | grep -q "Heimserver *online" && b status | grep -q "Mac *online"'; sleep 2; }
 newest() { ls -t "$T/$1/rooms" | head -1; }
@@ -85,10 +85,22 @@ kill "$watching" 2>/dev/null
 check "a room that was closed is not closed again" '[ "$(grep -c "^Closed: " "$T/b/rooms/$ROOM2/log.md")" = 1 ] && [ "$(grep -c "^Closed: " "$T/b/rooms/$ROOM4/log.md")" = 1 ]'
 wait
 
+# 5. Commands that are called at the same time start one daemon, so that `agora stop` reaches the one there is.
+started() { grep -c "agora daemon running" "$T/c/daemon.log"; }
+c() { AGORA_HOME="$T/c" "$BIN" "$@"; }
+c setup --name Third >/dev/null
+for i in $(seq 1 8); do c status > "$T/c$i" 2>&1 & done; wait
+check "eight commands at once start one daemon, and each has its answer" '[ "$(started)" = 1 ] && [ "$(grep -l "Third" "$T"/c[1-8] | wc -l)" -eq 8 ]'
+c stop >/dev/null; c status >/dev/null
+check "a command right after agora stop starts the next one" '[ "$(started)" = 2 ] && c status | grep -q Third'
+PID="$(sed -n 's/.*"pid" *: *\([0-9]*\).*/\1/p' "$T/c/daemon.json")"
+c stop >/dev/null
+check "after agora stop none is left" 'wait_for 10 "! kill -0 $PID 2>/dev/null" && sleep 2 && [ "$(started)" = 2 ] && [ ! -e "$T/c/daemon.json" ]'
+
 if [ "$fail" = 0 ]; then
   echo "ALL PASSED"
 else
-  for f in out1 out2 watch2 out3 out4 watch4; do echo "--- $f"; cat "$T/$f" 2>/dev/null; done
+  for f in out1 out2 watch2 out3 out4 watch4 c1 c8 c/daemon.log; do echo "--- $f"; cat "$T/$f" 2>/dev/null; done
   echo "--- room log 2"; cat "$LOG2"
   echo "--- daemon log a"; tail -15 "$T/a/daemon.log"
   echo "--- daemon log b"; tail -15 "$T/b/daemon.log"

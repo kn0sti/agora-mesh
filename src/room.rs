@@ -268,9 +268,14 @@ pub fn close(room_id: &str, why: &str) {
     if dir.join("result.md").exists() {
         return;
     }
-    if !log.contains("\n---\nClosed: ") {
-        append(&dir, "log.md", &format!("\n---\nClosed: {why}."));
-    }
+    let why = match log.rsplit_once("\n---\nClosed: ") {
+        // It was over before: its own reason counts, without what this peer used.
+        Some((_, line)) => line.lines().next().unwrap_or_default().split(". This peer: ").next().unwrap_or_default().trim_end_matches('.'),
+        None => {
+            append(&dir, "log.md", &format!("\n---\nClosed: {why}."));
+            why
+        }
+    };
     let _ = write_private(&dir.join("result.md"), &format!("The room has no result here: {why}."));
 }
 
@@ -2338,6 +2343,20 @@ mod joiner_tests {
             }
             panic!("nothing waits for a human");
         }
+    }
+
+    #[test]
+    fn a_room_that_was_closed_keeps_its_own_reason() {
+        let home = Home::new();
+        for (id, log) in [("r1", "# Room r1\n"), ("r2", "# Room r2\n\n---\nClosed: paused. This peer: 3 turns, 0 tokens.\n")] {
+            crate::state::private_dir(&room_dir(id)).unwrap();
+            std::fs::write(room_dir(id).join("log.md"), log).unwrap();
+            close(id, "its daemon was stopped");
+        }
+        assert!(home.read("rooms/r1/log.md").ends_with("\n---\nClosed: its daemon was stopped.\n"), "{}", home.read("rooms/r1/log.md"));
+        assert_eq!(home.read("rooms/r1/result.md"), "The room has no result here: its daemon was stopped.");
+        assert_eq!(home.read("rooms/r2/log.md").matches("Closed: ").count(), 1);
+        assert_eq!(home.read("rooms/r2/result.md"), "The room has no result here: paused.");
     }
 
     #[tokio::test]

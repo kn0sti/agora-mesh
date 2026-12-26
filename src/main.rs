@@ -18,7 +18,7 @@ mod text;
 use std::collections::HashMap;
 use std::io::Write;
 use std::net::TcpStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
@@ -463,7 +463,22 @@ fn connect_or_start() -> Result<Connection> {
     if State::load()?.is_none() {
         bail!("not set up yet: run `agora setup --name <peer-name>` first");
     }
-    let _ = std::fs::remove_file(DaemonInfo::path());
+    let mut daemon = start_daemon()?;
+    let until = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(100));
+        if let Some(c) = connect()? {
+            return Ok(c);
+        }
+        // It ends without an error if another daemon runs, and that one can have been stopped just now.
+        if daemon.try_wait()?.is_some_and(|status| status.success()) {
+            daemon = start_daemon()?;
+        }
+    }
+    bail!("the daemon did not start; see {}", state::home().join("daemon.log").display())
+}
+
+fn start_daemon() -> Result<std::process::Child> {
     let log = state::append_private(&state::home().join("daemon.log"))?;
     keep_std_handles_from_children();
     std::process::Command::new(std::env::current_exe()?)
@@ -472,14 +487,7 @@ fn connect_or_start() -> Result<Connection> {
         .stdout(log.try_clone()?)
         .stderr(log)
         .spawn()
-        .context("starting the daemon")?;
-    for _ in 0..100 {
-        std::thread::sleep(Duration::from_millis(100));
-        if let Some(c) = connect()? {
-            return Ok(c);
-        }
-    }
-    bail!("the daemon did not start; see {}", state::home().join("daemon.log").display())
+        .context("starting the daemon")
 }
 
 /// On Windows a child inherits every inheritable handle, so the daemon would
@@ -665,8 +673,6 @@ fn watch(room: &str) -> Result<()> {
 /// directory, never another process that happens to have its old pid.
 fn stop() -> Result<()> {
     let Some(daemon) = connect()? else {
-        // Nothing answers: at most a file left behind by a daemon that died.
-        let _ = std::fs::remove_file(DaemonInfo::path());
         say!("The daemon is not running.");
         return Ok(());
     };

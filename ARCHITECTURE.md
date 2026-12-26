@@ -25,6 +25,8 @@ One Rust binary is both daemon and command. Source: `src/main.rs` (command), `da
 
 **Command and daemon.** Every user of a machine can connect to the daemon's port, and can listen on it when the daemon is gone. So each connection begins with both sides showing that they know the token in `daemon.json`, which only the user can read: each sends a random number and gets it back in a keyed hash. The token itself is not sent, and a command that finds another program on the port tells it nothing and starts its own daemon. Commands and daemons before 0.6.2 send the token instead. The daemon still takes that from such a command, and a command does it for such a daemon only while the process named in `daemon.json` runs. That file also names the daemon's version: a command that is newer says so on every call, because the rules of the older daemon hold until `agora stop`, and it leaves `agora approve --words` to no daemon that would not compare the words. At most 32 connections can be open that have not shown who they are, for ten seconds each. Another user can therefore make a command wait, and nothing more.
 
+A data directory has one daemon. Commands that are called at the same time while none runs each start one; the daemon that gets the lock on `daemon.lock` stays, and the others end as soon as it answers. The system gives the lock back when a daemon ends in whatever way. One that starts while another is still taking leave of its rooms waits for it, for ten seconds at most. Up to version 0.6.2 there was no lock, and `agora stop` and `agora panic` reached only the daemon that had written `daemon.json` last.
+
 ### Files
 
 Everything lives under `~/.agora/` (`AGORA_HOME` names another directory, which also lets several daemons run on one machine). The daemon closes this directory to other users when it starts (mode 0700), and new files in it are readable by the user only. The copies in an Obsidian vault have the permissions the vault gives them.
@@ -32,7 +34,7 @@ Everything lives under `~/.agora/` (`AGORA_HOME` names another directory, which 
 | Path | Content |
 |---|---|
 | `state.json` | peer name, secret key, networks and their peers, former peers and their settings, registered projects, block list, settings |
-| `daemon.json`, `daemon.log` | port, token and version of the running daemon; its log |
+| `daemon.json`, `daemon.lock`, `daemon.log` | port, token and version of the running daemon; the lock it holds; its log |
 | `harness.toml` | this machine's harness profiles and which one is the default (section 5) |
 | `events.log` | one line per event (section 8) |
 | `rooms/<id>/` | `log.md`, `result.md`, `closing.md`, `stats.json`, `timeline.tsv`, `members` of one room; removed 30 days after the last change |
@@ -127,9 +129,9 @@ Rights count from the next session on. An invitation that waited is accepted wit
 
 **A peer with full rights can make this machine run commands.** That is the purpose of the tool and its main risk. The warning is shown by `agora open` and `agora join`.
 
-`agora panic` stops all rooms on this machine, also in the middle of a turn. A session is ended with everything it started: Claude Code gives each command a process group of its own, so the daemon goes from parent to child, stops every process it finds so that none can start another, and then kills them all, with their groups. Up to version 0.6.2 it killed the session's own group only, and a command that was running went on. What a command left running in the background when it ended itself is not found. On Windows only the agent's own process is ended.
+`agora panic` stops all rooms on this machine, also in the middle of a turn. A session is ended with everything it started: Claude Code gives each command a process group of its own, so the daemon goes from parent to child, stops every process it finds so that none can start another, and then kills them all, with their groups, the last one found first. A session that ends with its room is ended in the same way, with what it left running. On a Mac the processes come from `ps`, which has two seconds; without its answer only the session's own group is killed. Up to version 0.6.2 it killed the session's own group only, and a command that was running went on. What a command left running in the background when it ended itself is not found. On Windows only the agent's own process is ended.
 
-`agora stop` stops the daemon through its control socket, and with it every session in the same way. Before it ends, the daemon takes leave of its rooms, for three seconds at most: a room opened here is closed on the other machines too, and from a room joined here this machine drops out (section 6, "Lost peers"). A logout and a `kill` do the same.
+`agora stop` stops the daemon through its control socket, and with it every session in the same way. Before it ends, the daemon takes leave of its rooms, for three seconds at most: a room opened here is closed on the other machines too (a package that is being built there is finished first, section 6, "Progress"), and from a room joined here this machine drops out (section 6, "Lost peers"). A logout and a `kill` do the same.
 
 ## 5. Rooms
 

@@ -1,9 +1,10 @@
 //! The background daemon: peer connections, join approval, local control socket.
 
 use std::collections::{HashMap, HashSet};
+use std::fs::TryLockError;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 use iroh::endpoint::{RecvStream, SendStream, presets};
@@ -12,7 +13,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 
-use crate::control::{self, DaemonInfo, Request, Response};
+use crate::control::{self, Connection, DaemonInfo, Request, Response};
 use crate::members;
 use crate::memory::{self, MemEntry};
 use crate::project::{self, Found};
@@ -573,8 +574,39 @@ pub fn secret_key_from_hex(hex: &str) -> Result<SecretKey> {
     Ok(SecretKey::from_bytes(&bytes))
 }
 
+/// Makes this daemon the only one of its data directory for as long as the file
+/// is held: commands that are called at the same time each start one. None if
+/// another daemon answers. One that is just ending is waited for.
+fn only_one(patience: Duration) -> Result<Option<std::fs::File>> {
+    let path = home().join("daemon.lock");
+    let file = append_private(&path)?;
+    let until = Instant::now() + patience;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(e)) => {
+                eprintln!("{} cannot be locked, so a second daemon would not be noticed: {e}", path.display());
+                return Ok(Some(file));
+            }
+        }
+        if DaemonInfo::read().is_some_and(|info| matches!(Connection::open(&info), Ok(Some(_)))) {
+            return Ok(None);
+        }
+        if Instant::now() > until {
+            bail!("another daemon holds {} and does not answer", path.display());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 pub async fn run() -> Result<()> {
-    let mut state = State::load()?.ok_or_else(|| anyhow!("not set up yet: run `agora setup --name <peer-name>` first"))?;
+    let load = || State::load()?.ok_or_else(|| anyhow!("not set up yet: run `agora setup --name <peer-name>` first"));
+    load()?;
+    let Some(_only_one) = only_one(Duration::from_secs(10))? else { return Ok(()) };
+    // What a daemon that was killed left behind.
+    let _ = std::fs::remove_file(DaemonInfo::path());
+    let mut state = load()?;
     state.settle();
     private_home()?;
     let secret = secret_key_from_hex(&state.secret_key)?;
@@ -2412,6 +2444,22 @@ mod peer_tests {
         apply(&shared, &id(2), NET, &mac, members(&[(1, "Heimserver"), (2, "Mac"), (3, "Laptop")], 1 << 60)).unwrap();
         assert!(home.read("events.log").contains("the list of \"Mac\" counts far more changes than ours"));
         assert!(command(&shared, &request("revoke", &[("name", "Laptop")])).unwrap().contains("run `agora revoke` there as well"));
+    }
+
+    #[test]
+    fn a_data_directory_has_one_daemon() {
+        let _home = Home::new();
+        let first = only_one(Duration::ZERO).unwrap();
+        assert!(first.is_some());
+        // Nobody answers: it is not taken for a daemon that runs.
+        assert!(only_one(Duration::ZERO).is_err());
+        // One that ends meanwhile is waited for.
+        let ending = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(first);
+        });
+        assert!(only_one(Duration::from_secs(10)).unwrap().is_some());
+        ending.join().unwrap();
     }
 
     #[tokio::test]
