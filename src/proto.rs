@@ -62,7 +62,7 @@ pub enum Msg {
         #[serde(default)]
         project: Option<String>,
         participants: Vec<Participant>,
-        /// "" for a room, "ask" for a single question.
+        /// "" for a room, "ask" for a single question, "task" for a task.
         #[serde(default)]
         mode: String,
         /// For a peer invited into a running room: what was said so far.
@@ -219,19 +219,31 @@ impl Capacity {
 /// form `- <peer name>: <package>`. Returns the index into `names` and the title.
 pub fn parse_packages(text: &str, names: &[String]) -> Vec<(usize, String)> {
     let mut out = Vec::new();
-    for line in text.lines() {
-        let line = line.trim().trim_start_matches(|c: char| c == '-' || c == '*' || c == '.' || c == ')' || c.is_ascii_digit() || c == ' ');
-        let Some((who, title)) = line.split_once(':') else { continue };
-        let who = who.trim().trim_matches(|c| c == '*' || c == '`' || c == '"').to_lowercase();
-        let title = title.trim();
-        if title.is_empty() {
-            continue;
-        }
-        if let Some(i) = names.iter().position(|n| n.to_lowercase() == who) {
+    for (who, title) in text.lines().filter_map(package_line) {
+        if let Some(i) = names.iter().position(|n| n.to_lowercase() == who.to_lowercase()) {
             out.push((i, title.to_string()));
         }
     }
     out
+}
+
+/// The name and the package of a line that gives somebody one.
+fn package_line(line: &str) -> Option<(&str, &str)> {
+    let line = line.trim().trim_start_matches(|c: char| c == '-' || c == '*' || c == '.' || c == ')' || c.is_ascii_digit() || c == ' ');
+    let (who, title) = line.split_once(':')?;
+    let (who, title) = (who.trim().trim_matches(|c| c == '*' || c == '`' || c == '"'), title.trim());
+    (!who.is_empty() && !title.is_empty()).then_some((who, title))
+}
+
+/// A SPLIT_WORK message with other names for the owners of the packages. Each
+/// machine has its own name for a peer, and a split goes by the names.
+pub fn rename_owners<'a>(text: &str, names: impl Iterator<Item = (&'a str, &'a str)> + Clone) -> String {
+    let line = |line: &str| {
+        let who = package_line(line).map(|(who, _)| who)?;
+        let (from, to) = names.clone().find(|(from, _)| from.to_lowercase() == who.to_lowercase())?;
+        (from != to).then(|| line.replacen(who, to, 1))
+    };
+    text.split('\n').map(|l| line(l).unwrap_or_else(|| l.to_string())).collect::<Vec<_>>().join("\n")
 }
 
 /// Kinds an agent may put on the first line of a contribution.
@@ -417,6 +429,16 @@ mod tests {
         let text = "We split it:\n- Mac: backend API\n* **heimserver**: frontend\n2. Nobody: ignored\n- Mac:";
         assert_eq!(parse_packages(text, &names), vec![(0, "backend API".to_string()), (1, "frontend".to_string())]);
         assert!(parse_packages("no packages here", &names).is_empty());
+    }
+
+    #[test]
+    fn a_split_goes_from_one_machine_to_another() {
+        // This machine calls them Mac and Mac-2, the other one the other way round.
+        let names = [("Mac", "Mac-2"), ("Mac-2", "Mac"), ("Bro", "Büro")];
+        let text = "We split it, Mac:\n- Mac: backend for Mac\n* **mac-2**: docs\n3. Bro: tests\n- Nobody: x\n\nMac-2 agreed.";
+        let there = rename_owners(text, names.iter().copied());
+        assert_eq!(there, "We split it, Mac:\n- Mac-2: backend for Mac\n* **Mac**: docs\n3. Büro: tests\n- Nobody: x\n\nMac-2 agreed.");
+        assert_eq!(rename_owners(&there, names.iter().map(|(a, b)| (*b, *a))), text.replace("mac-2", "Mac-2"));
     }
 
     #[test]

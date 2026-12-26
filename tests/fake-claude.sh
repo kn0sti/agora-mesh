@@ -14,7 +14,8 @@
 #   FAKE_NOREPORT=2  the same, and does not report when asked again either
 #   FAKE_UTIL        utilization it reports with every turn (default 0.42)
 #   FAKE_DELAY       seconds to wait before every answer
-# The arguments of every start are appended to $AGORA_HOME/fake-args.log.
+# The arguments of every start are appended to $AGORA_HOME/fake-args.log, and
+# what it is told in every turn to $AGORA_HOME/fake-turns.log.
 # A start that is pointed at another model service is noted in
 # $AGORA_HOME/fake-env.log: the address, whether the key is the one in
 # FAKE_EXPECT_TOKEN (the key itself is not written), and the Anthropic key it sees.
@@ -35,6 +36,7 @@ limit() {
   printf '{"type":"result","is_error":true,"api_error_status":429,"result":"You have hit your usage limit","usage":{"input_tokens":0,"output_tokens":0}}\n'
 }
 while IFS= read -r line; do
+  [ -n "${AGORA_HOME:-}" ] && printf '%s\n' "$line" >> "$AGORA_HOME/fake-turns.log"
   case "$line" in *"· HUMAN]"*) human=1 ;; esac
   # Says so once it has been told about a new shared-memory entry.
   case "$line" in *"[shared memory, new]"*) memory=" saw-memory-notice" ;; esac
@@ -84,6 +86,7 @@ while IFS= read -r line; do
         *"· BRIEF]"*) answer "CRITIQUE\\nLate, but I read what was said. saw-catch-up" ;;
         *) answer "CRITIQUE\\nLate, and nobody told me anything." ;;
       esac ;;
+    *"SAY_A_SPLIT"*) answer "SPLIT_WORK\\n- Heimserver: docs\\n- Mac: code\\n- Mac-3: tests" ;;
     *"Your turn"*)
       n=$((n + 1))
       critic=0; case "$line" in *"you are its critic"*) critic=1 ;; esac

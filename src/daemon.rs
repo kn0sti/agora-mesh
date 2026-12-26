@@ -17,7 +17,7 @@ use crate::members;
 use crate::memory::{self, MemEntry};
 use crate::project;
 use crate::proto::{self, ALPN, Capacity, Member, Msg, Participant, Ticket};
-use crate::room::{self, Invite, RoomEvent, RoomHandle, RoomState};
+use crate::room::{self, Invite, Mode, RoomEvent, RoomHandle, RoomState};
 use crate::state::{NetStatus, Network, State, append_private, home, private_home, write_private};
 use crate::text;
 
@@ -40,7 +40,7 @@ const MAX_ASKED: usize = 1000;
 /// Events one peer can cause here within `EVENT_WINDOW`. All peers that ask to join count as one.
 const MAX_EVENTS: u32 = 30;
 const EVENT_WINDOW: Duration = Duration::from_secs(10 * 60);
-/// Invitations of one peer that can wait for `agora accept`.
+/// Invitations of one peer that can wait for `agora accept`, and its tasks that can wait for `agora go`.
 const MAX_INVITES: usize = 8;
 /// Participants an invitation can name.
 const MAX_PARTICIPANTS: usize = 64;
@@ -60,6 +60,8 @@ struct Waiting {
     what: String,
     /// All the session will be told besides, for `agora rooms`.
     details: String,
+    /// Nothing else happens in its room, so it takes none of the `MAX_ROOMS` places.
+    task: bool,
 }
 
 pub struct Shared {
@@ -144,9 +146,15 @@ impl Shared {
         }
     }
 
+    /// The rooms this machine works in. A task that waits for a human is none yet.
+    fn working_rooms(&self) -> usize {
+        let tasks = self.waiting.lock().unwrap().values().filter(|w| w.task).count();
+        self.rooms.lock().unwrap().len().saturating_sub(tasks)
+    }
+
     /// Tells every connected peer how many rooms run here. Call after a change.
     pub fn announce_rooms(&self) {
-        let rooms = self.rooms.lock().unwrap().len() as u32;
+        let rooms = self.working_rooms() as u32;
         let harness = crate::harness::own_info();
         for tx in self.conns.lock().unwrap().values() {
             let _ = tx.send(Msg::Busy { rooms, harness: harness.clone() });
@@ -164,10 +172,11 @@ impl Shared {
     }
 
     /// Something from a peer waits for this machine's human in a room. Returns its number.
-    pub fn wait_for_go(&self, room: &str, from: &str, what: &str, details: &str) -> u64 {
-        static NUMBER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let number = NUMBER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.waiting.lock().unwrap().insert(room.to_string(), Waiting { number, what: what.to_string(), details: details.to_string() });
+    pub fn wait_for_go(&self, room: &str, from: &str, what: &str, details: &str, task: bool) -> u64 {
+        static NUMBER: AtomicU64 = AtomicU64::new(1);
+        let number = NUMBER.fetch_add(1, Ordering::Relaxed);
+        let waiting = Waiting { number, what: what.to_string(), details: details.to_string(), task };
+        self.waiting.lock().unwrap().insert(room.to_string(), waiting);
         let what = if self.may_speak_up(from) { text::one_line(what, 200) } else { format!("work from {}", self.name_of(from)) };
         self.peer_event(from, "work-waiting", &format!("{room}: {what} waits for a go on this machine (agora rooms {room} shows all of it, agora go {room} starts it)"));
         number
@@ -425,7 +434,7 @@ fn sync_memory(shared: &Arc<Shared>, peer: &str) {
     let Some(tx) = shared.conns.lock().unwrap().get(peer).cloned() else { return };
     let networks: Vec<String> = shared.state.lock().unwrap().networks.iter().filter(|n| n.peers.iter().any(|m| m.id == peer)).map(|n| n.id.clone()).collect();
     // What the peer shows for us in `agora peers`, then every entry we share.
-    let _ = tx.send(Msg::Busy { rooms: shared.rooms.lock().unwrap().len() as u32, harness: crate::harness::own_info() });
+    let _ = tx.send(Msg::Busy { rooms: shared.working_rooms() as u32, harness: crate::harness::own_info() });
     if let Some(capacity) = shared.capacity_of(&shared.me) {
         let _ = tx.send(Msg::Status { capacity });
     }
@@ -954,12 +963,21 @@ fn apply(shared: &Arc<Shared>, peer: &str, network: &str, tx: &mpsc::UnboundedSe
         }
         Msg::RoomInvite { room_id, topic, turn_budget, participants, project, mode, catch_up, seq, lean, model, .. } => {
             if is_live_member(shared, peer, tx) {
+                let Some(mode) = Mode::parse(&mode) else {
+                    if room::valid_room_id(&room_id) {
+                        shared.send_to(peer, Msg::RoomDecline { room_id, reason: "its version of agora-mesh does not know this kind of invitation".into() });
+                    }
+                    return Ok(true);
+                };
                 // Names and texts are the peer's; from here on they are ones that can be shown.
-                let participants = {
+                let (participants, names) = {
                     let state = shared.state.lock().unwrap();
                     let mut ids = HashSet::new();
-                    let known = participants.into_iter().take(MAX_PARTICIPANTS).filter(|p| p.id.parse::<EndpointId>().is_ok() && ids.insert(p.id.clone()));
-                    known.map(|p| Participant { name: state.participant_name(&shared.me, &p.id, &p.name), id: p.id }).collect()
+                    let known = participants.into_iter().take(MAX_PARTICIPANTS).filter(|p| valid_peer_id(&p.id) && ids.insert(p.id.clone()));
+                    known
+                        .map(|p| (state.participant_name(&shared.me, &p.id, &p.name), p))
+                        .map(|(name, p)| (Participant { name: name.clone(), id: p.id }, (name, text::one_line(&p.name, 40))))
+                        .unzip()
                 };
                 let invite = Invite {
                     room_id,
@@ -967,6 +985,7 @@ fn apply(shared: &Arc<Shared>, peer: &str, network: &str, tx: &mpsc::UnboundedSe
                     from: peer.to_string(),
                     turn_budget,
                     participants,
+                    names,
                     rights: String::new(),
                     project: project.map(|p| text::one_line(&p, 300)),
                     mode,
@@ -980,6 +999,8 @@ fn apply(shared: &Arc<Shared>, peer: &str, network: &str, tx: &mpsc::UnboundedSe
             }
             Ok(true)
         }
+        // A message without an author is none. The id becomes a part of the name if the peer is not known here.
+        Msg::Discuss { ref from, .. } if !valid_peer_id(from) => Ok(true),
         Msg::RoomJoin { ref room_id }
         | Msg::RoomDecline { ref room_id, .. }
         | Msg::Say { ref room_id, .. }
@@ -1044,6 +1065,10 @@ fn is_live_member(shared: &Shared, peer: &str, tx: &mpsc::UnboundedSender<Msg>) 
     shared.conns.lock().unwrap().get(peer).is_some_and(|t| t.same_channel(tx))
 }
 
+fn valid_peer_id(id: &str) -> bool {
+    id.parse::<EndpointId>().is_ok_and(|parsed| parsed.to_string() == id)
+}
+
 fn member(shared: &Shared, id: &str) -> Option<Member> {
     let state = shared.state.lock().unwrap();
     state.networks.iter().flat_map(|n| n.peers.iter()).find(|m| m.id == id).cloned()
@@ -1051,7 +1076,7 @@ fn member(shared: &Shared, id: &str) -> Option<Member> {
 
 /// A peer invites us into a room. Peers we gave level 2 or higher start a session
 /// at once; all others wait for `agora accept`.
-fn on_invite(shared: &Arc<Shared>, peer: &str, mut invite: Invite) {
+fn on_invite(shared: &Arc<Shared>, peer: &str, invite: Invite) {
     let Some(m) = member(shared, peer) else { return };
     let room_id = invite.room_id.clone();
     if !room::valid_room_id(&room_id) {
@@ -1074,9 +1099,11 @@ fn on_invite(shared: &Arc<Shared>, peer: &str, mut invite: Invite) {
         shared.send_to(peer, Msg::RoomDecline { room_id, reason: format!("{MAX_INVITES} of its invitations wait for a human already") });
         return;
     }
-    invite.rights = m.rights.clone();
-    let busy = shared.rooms.lock().unwrap().len() >= MAX_ROOMS;
-    if busy {
+    let waits = invite.mode == Mode::Task && m.ask;
+    let theirs = shared.rooms.lock().unwrap().values().filter(|r| r.from.as_deref() == Some(peer)).count();
+    if waits && theirs >= MAX_INVITES {
+        shared.send_to(peer, Msg::RoomDecline { room_id, reason: format!("{MAX_INVITES} of its tasks wait for a human already") });
+    } else if !waits && shared.working_rooms() >= MAX_ROOMS {
         shared.send_to(peer, Msg::RoomDecline { room_id, reason: format!("already in {MAX_ROOMS} rooms") });
     } else if m.level >= 2 {
         start_joiner(shared, invite);
@@ -1591,12 +1618,15 @@ A member on which this machine has limited rights (`read` or `talk`) does not: r
         "rooms" => Ok(rooms(shared, req.args.get("room").map(String::as_str).filter(|r| !r.is_empty()))),
         "accept" => {
             let id = arg("room")?;
-            let mut invite = shared.invites.lock().unwrap().remove(&id).ok_or_else(|| anyhow!("no invitation for room {id}"))?;
-            // What counts is what the peer may do now, not when it asked.
+            let invite = shared.invites.lock().unwrap().remove(&id).ok_or_else(|| anyhow!("no invitation for room {id}"))?;
             let m = member(shared, &invite.from).ok_or_else(|| anyhow!("the peer that sent this invitation is no longer a member"))?;
-            invite.rights = m.rights.clone();
-            let go = if m.ask && invite.mode != "ask" { " Work waits for your `agora go` before it starts." } else { "" };
-            let text = format!("Joined room {id}: {} of \"{}\", with rights {}.{go} Follow it with `agora watch {id}`.", invite.what(), m.name, m.rights);
+            let what = match invite.mode {
+                Mode::Task if m.ask => format!("with rights {}. It waits for your `agora go` before it starts.", m.rights),
+                Mode::Room if m.ask && m.rights == "full" => "where it only reads here. Work waits for your `agora go`, and has full rights then.".to_string(),
+                Mode::Ask if m.ask && m.rights == "full" => "where it only reads here.".to_string(),
+                _ => format!("with rights {}.", m.rights),
+            };
+            let text = format!("Joined room {id}: {} of \"{}\", {what} Follow it with `agora watch {id}`.", invite.what(), m.name);
             start_joiner(shared, invite);
             Ok(text)
         }
@@ -1668,7 +1698,7 @@ async fn waiting_command(shared: &Arc<Shared>, req: &Request) -> Result<String> 
     match req.cmd.as_str() {
         "discuss" => discuss(shared, req).await,
         "ask" | "delegate" => {
-            let mode = if req.cmd == "delegate" { "task" } else { "ask" };
+            let mode = if req.cmd == "delegate" { Mode::Task } else { Mode::Ask };
             let question = arg("question")?;
             shared.sendable(&question)?;
             let peer = {
@@ -1688,7 +1718,7 @@ async fn waiting_command(shared: &Arc<Shared>, req: &Request) -> Result<String> 
             shared.sendable_project(&project)?;
             let id = data_encoding::HEXLOWER.encode(&rand::random::<[u8; 4]>());
             let (tx, rx) = mpsc::channel(1024);
-            let role = if mode == "task" { "delegated" } else { "asking" };
+            let role = if mode == Mode::Task { "delegated" } else { "asking" };
             let (cancel, _) = watch::channel(false);
             shared.rooms.lock().unwrap().insert(id.clone(), RoomHandle { topic: question.clone(), role, tx, state: None, cancel, from: None });
             shared.announce_rooms();
@@ -1726,7 +1756,7 @@ async fn waiting_command(shared: &Arc<Shared>, req: &Request) -> Result<String> 
             // If the room was waiting for this answer, return once it runs again,
             // so a following `agora wait` does not see the old question.
             if let Some(mut state) = state {
-                let paused = matches!(*state.borrow(), RoomState::Paused(_) | RoomState::Approval(_));
+                let paused = matches!(*state.borrow(), RoomState::Paused(_) | RoomState::Approval(..));
                 if paused {
                     let _ = tokio::time::timeout(Duration::from_secs(3), state.changed()).await;
                 }
@@ -1755,21 +1785,26 @@ async fn waiting_command(shared: &Arc<Shared>, req: &Request) -> Result<String> 
                 let room = rooms.get(&id).ok_or_else(|| anyhow!("no running room {id}"))?;
                 (room.tx.clone(), room.state.clone(), room.role == "opened")
             };
-            let waiting = shared.waiting.lock().unwrap().get(&id).map(|w| (w.number, w.what.clone()));
+            let waiting = shared.waiting.lock().unwrap().get(&id).map(|w| (w.number, w.what.clone(), w.task));
+            // What the go is for goes into the answer, so that nobody has to guess it.
+            let split = state.as_ref().and_then(|s| if let RoomState::Approval(split, _) = &*s.borrow() { Some(split.clone()) } else { None });
             let waits = match &state {
-                Some(state) => (matches!(*state.borrow(), RoomState::Approval(_)) || (!go && matches!(*state.borrow(), RoomState::Paused(_)))).then_some(0),
-                None => waiting.as_ref().map(|(number, _)| *number),
+                Some(state) => (split.is_some() || (!go && matches!(*state.borrow(), RoomState::Paused(_)))).then_some(0),
+                None => waiting.as_ref().map(|(number, ..)| *number),
             };
             let Some(number) = waits else {
                 bail!("room {id} is not waiting for {}", if go { "a go" } else { "a human" });
             };
+            if go && waiting.as_ref().is_some_and(|(_, _, task)| *task) && shared.working_rooms() >= MAX_ROOMS {
+                bail!("already in {MAX_ROOMS} rooms; the task can start when one of them has closed");
+            }
             tx.try_send(if go { RoomEvent::Go(number) } else { RoomEvent::Cancel(number) }).map_err(|_| anyhow!("the room is not taking messages right now"))?;
             if let Some(mut state) = state {
                 let _ = tokio::time::timeout(Duration::from_secs(3), state.changed()).await;
             }
             Ok(match (go, opened) {
-                (true, true) => format!("The work starts. `agora wait {id}` prints the result."),
-                (true, false) => format!("It is being built on this machine: {}", waiting.map(|(_, what)| what).unwrap_or_default()),
+                (true, true) => format!("The work starts. `agora wait {id}` prints the result. The split:\n{}", split.unwrap_or_default()),
+                (true, false) => format!("It is being built on this machine: {}", waiting.map(|(_, what, _)| what).unwrap_or_default()),
                 (false, true) => format!("The room closes without the work. `agora wait {id}` prints what was agreed."),
                 (false, false) => "Refused. The room is told.".to_string(),
             })
@@ -1802,9 +1837,9 @@ async fn wait_room(id: &str, mut rx: watch::Receiver<RoomState>) -> Result<Strin
                     "[room {id} is paused: a human has to decide]\n{question}\n\nAnswer with `agora say {id} \"<answer>\"` (add `--turns N` to grant more turns), then run `agora wait {id}` for the result."
                 ));
             }
-            RoomState::Approval(split) => {
+            RoomState::Approval(split, proposal) => {
                 return Ok(format!(
-                    "[room {id} waits for your go: the peers agreed on this split]\n{split}\n\n`agora go {id}` starts the work as agreed. `agora say {id} \"<what to change>\"` sends it back to the peers. \
+                    "[room {id} waits for your go: the peers agreed on this split]\n{split}\n\nThe proposal in full:\n{proposal}\n\n`agora go {id}` starts the work as agreed. `agora say {id} \"<what to change>\"` sends it back to the peers. \
 `agora cancel {id}` closes the room without the work. Then run `agora wait {id}` for the result."
                 ));
             }
@@ -1868,7 +1903,7 @@ async fn discuss(shared: &Arc<Shared>, req: &Request) -> Result<String> {
         let state = shared.state.lock().unwrap();
         state.networks.iter().find(|n| n.peers.iter().any(|m| m.id == joiners[0].id)).map(|n| n.id.clone()).unwrap_or_default()
     };
-    if shared.rooms.lock().unwrap().len() >= MAX_ROOMS {
+    if shared.working_rooms() >= MAX_ROOMS {
         bail!("already in {MAX_ROOMS} rooms");
     }
     let project = project_of(shared, req)?;
@@ -1954,8 +1989,11 @@ fn rooms(shared: &Shared, only: Option<&str>) -> String {
     let waiting = shared.waiting.lock().unwrap();
     for (id, r) in shared.rooms.lock().unwrap().iter().filter(|(id, _)| only.is_none_or(|o| o == id.as_str())) {
         out.push_str(&format!("room {id}  {}  {}\n", r.role, text::one_line(&r.topic, 200)));
-        if r.state.as_ref().is_some_and(|s| matches!(*s.borrow(), RoomState::Approval(_))) {
-            out.push_str(&format!("    the agreed split waits for your go  (agora go {id})\n"));
+        if let Some(RoomState::Approval(split, proposal)) = r.state.as_ref().map(|s| s.borrow().clone()) {
+            out.push_str(&format!("    the agreed split waits for your go  (agora go {id})\n{}", text::quoted(&split, shown)));
+            if only.is_some() {
+                out.push_str(&format!("    the proposal in full\n{proposal}\n"));
+            }
         }
         if let Some(w) = waiting.get(id) {
             out.push_str(&format!("    {} waits for your go  (agora go {id}, or agora cancel {id})\n", w.what));
@@ -1970,8 +2008,9 @@ fn rooms(shared: &Shared, only: Option<&str>) -> String {
         let short_topic = text::one_line(&i.topic, 200);
         out.push_str(&format!("invitation {id} from \"{from}\" ({}): {short_topic}  (agora accept {id})\n", i.what()));
         // A human decides by this, so nothing of it is left out without a word.
-        if only.is_some() || short_topic != i.topic {
-            out.push_str(&text::quoted(&i.topic, shown));
+        let all = i.in_full();
+        if only.is_some() || short_topic != all {
+            out.push_str(&text::quoted(&all, shown));
         }
     }
     if out.is_empty() {
@@ -2013,7 +2052,7 @@ fn peers(shared: &Shared) -> String {
         1 => "working on 1 room".to_string(),
         n => format!("working on {n} rooms"),
     };
-    let mine = shared.rooms.lock().unwrap().len() as u32;
+    let mine = shared.working_rooms() as u32;
     let mut out = format!("{:<16} {:<22} {:<20} {}\n", state.name, "this machine", busy(mine), limit(&shared.me));
     let mut seen = HashSet::new();
     for m in state.networks.iter().flat_map(|n| n.peers.iter()) {
@@ -2069,7 +2108,8 @@ fn status(shared: &Shared) -> String {
                 out.push_str(&format!("network {}  {} peer(s)\n", net.id, net.peers.len()));
                 for m in &net.peers {
                     let link = if conns.contains_key(&m.id) { format!("online{}", path(&m.id)) } else { "offline".to_string() };
-                    out.push_str(&format!("  {:<16} {:<8} level {} rights {}{}\n", m.name, link, m.level, m.rights, cap(&m.id)));
+                    let ask = if m.ask { " work ask" } else { "" };
+                    out.push_str(&format!("  {:<16} {:<8} level {} rights {}{ask}{}\n", m.name, link, m.level, m.rights, cap(&m.id)));
                 }
             }
         }
@@ -2180,9 +2220,136 @@ mod peer_tests {
         assert!(apply(&shared, &id(2), NET, &mac, members(&[(1, "Heimserver"), (2, "Mac"), (3, "Laptop")], 9)).unwrap());
         assert!(member(&shared, &id(3)).is_none());
         assert_eq!(lists(&mut to_mac), [(vec!["Heimserver".to_string(), "Mac".to_string()], 10)]);
-        // It is a member again only when a human on this machine says so.
+        // It is a member again only when a human on this machine says so, and with the words it has if any are given.
+        assert!(command(&shared, &request("approve", &[("name", "Laptop"), ("words", "amber anchor apple arrow")])).unwrap_err().to_string().contains("not the words"));
         command(&shared, &request("approve", &[("name", "Laptop"), ("rights", "read")])).unwrap();
         assert_eq!(member(&shared, &id(3)).unwrap().rights, "read");
+        assert_eq!(command(&shared, &request("approve", &[("name", "Laptop")])).unwrap_err().to_string(), "no join request from \"Laptop\" (see `agora status`)");
+    }
+
+    #[tokio::test]
+    async fn a_human_hears_once_that_a_limited_peer_has_somebody_no_more() {
+        let home = Home::new();
+        let shared = daemon("full").await;
+        let (mac, _to_mac) = shared.link(&id(2));
+        command(&shared, &request("trust", &[("name", "Mac"), ("rights", "read")])).unwrap();
+        for version in [6, 7, 7] {
+            assert!(apply(&shared, &id(2), NET, &mac, members(&[(1, "Heimserver"), (2, "Mac")], version)).unwrap());
+        }
+        let told = || home.read("events.log").matches("\"Laptop\" is no member for \"Mac\", which may have revoked it").count();
+        assert_eq!((told(), member(&shared, &id(3)).is_some()), (1, true));
+        // It has it again, and then no more: that is news.
+        apply(&shared, &id(2), NET, &mac, members(&[(1, "Heimserver"), (2, "Mac"), (3, "Laptop")], 8)).unwrap();
+        apply(&shared, &id(2), NET, &mac, members(&[(1, "Heimserver"), (2, "Mac")], 9)).unwrap();
+        assert_eq!(told(), 2);
+        // A counter that nobody can have reached by counting is told as well.
+        apply(&shared, &id(2), NET, &mac, members(&[(1, "Heimserver"), (2, "Mac"), (3, "Laptop")], 1 << 60)).unwrap();
+        assert!(home.read("events.log").contains("the list of \"Mac\" counts far more changes than ours"));
+        assert!(command(&shared, &request("revoke", &[("name", "Laptop")])).unwrap().contains("run `agora revoke` there as well"));
+    }
+
+    #[tokio::test]
+    async fn a_machine_that_is_taken_out_closes_its_other_links() {
+        let _home = Home::new();
+        let shared = daemon("full").await;
+        shared.endpoint.set_alpns(vec![ALPN.to_vec()]);
+        let other = Endpoint::builder(presets::Minimal).bind().await.unwrap();
+        let addr = shared.endpoint.addr();
+        let (theirs, ours) = tokio::join!(async { other.connect(addr, ALPN).await.unwrap() }, async { shared.endpoint.accept().await.unwrap().await.unwrap() });
+        let (mac, _to_mac) = shared.link(&id(2));
+        let _laptop = shared.link(&id(3));
+        shared.links.lock().unwrap().insert(id(3), ours);
+        assert!(!apply(&shared, &id(2), NET, &mac, members(&[(2, "Mac"), (3, "Laptop")], 6)).unwrap());
+        tokio::time::timeout(Duration::from_secs(10), theirs.closed()).await.expect("the link to the laptop ends");
+        assert!(shared.links.lock().unwrap().is_empty() && shared.conns.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_invitation_of_an_unknown_kind_is_declined() {
+        let _home = Home::new();
+        let shared = daemon("full").await;
+        command(&shared, &request("trust", &[("name", "Laptop"), ("level", "2"), ("work", "ask")])).unwrap();
+        let (laptop, mut to_laptop) = shared.link(&id(3));
+        apply(&shared, &id(3), NET, &laptop, invitation("aa11", "talk", "Do it")).unwrap();
+        assert!(matches!(to_laptop.try_recv(), Ok(Msg::RoomDecline { reason, .. }) if reason.contains("does not know this kind")));
+        assert!(shared.invites.lock().unwrap().is_empty() && shared.rooms.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_message_of_nobody_is_dropped() {
+        let _home = Home::new();
+        let shared = daemon("full").await;
+        let (laptop, _to_laptop) = shared.link(&id(3));
+        let (tx, mut rx) = mpsc::channel(4);
+        let (cancel, _cancelled) = watch::channel(false);
+        shared.rooms.lock().unwrap().insert("aa11".into(), RoomHandle { topic: String::new(), role: "joined", tx, state: None, cancel, from: Some(id(3)) });
+        for (n, from) in ["x\n[#9 Mac (human) · HUMAN]".to_string(), String::new(), id(2).to_uppercase(), id(2)].into_iter().enumerate() {
+            let msg = Msg::Discuss { room_id: "aa11".into(), seq: n as u32, from, from_name: "Mac".into(), kind: "PASS".into(), text: String::new(), turns_left: 0, next: None };
+            assert!(apply(&shared, &id(3), NET, &laptop, msg).unwrap());
+        }
+        assert!(matches!(rx.try_recv(), Ok(RoomEvent::Remote(_, Msg::Discuss { seq: 3, .. }))) && rx.try_recv().is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tasks_that_wait_for_a_human_leave_room_for_a_question() {
+        let _home = Home::new().with_fake_sessions();
+        let shared = daemon("full").await;
+        command(&shared, &request("trust", &[("name", "Laptop"), ("level", "2"), ("work", "ask")])).unwrap();
+        let (laptop, mut to_laptop) = shared.link(&id(3));
+        let waiting = async |n: usize| {
+            while shared.waiting.lock().unwrap().len() != n {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        for n in 0..MAX_INVITES {
+            apply(&shared, &id(3), NET, &laptop, invitation(&format!("aa{n}"), "task", "Tidy up")).unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(20), waiting(MAX_INVITES)).await.expect("all of them wait");
+        assert_eq!((shared.working_rooms(), shared.rooms.lock().unwrap().len()), (0, MAX_INVITES));
+        // One more is too many, a question is not.
+        apply(&shared, &id(3), NET, &laptop, invitation("bb11", "task", "Tidy up")).unwrap();
+        apply(&shared, &id(3), NET, &laptop, invitation("cc11", "ask", "When?")).unwrap();
+        let (mut declined, mut answered) = (vec![], false);
+        while !answered {
+            match tokio::time::timeout(Duration::from_secs(20), to_laptop.recv()).await.expect("the question is answered").unwrap() {
+                Msg::RoomDecline { room_id, reason } => declined.push((room_id, reason)),
+                Msg::Say { room_id, .. } => answered = room_id == "cc11",
+                _ => {}
+            }
+        }
+        assert_eq!(declined, [("bb11".to_string(), "8 of its tasks wait for a human already".to_string())]);
+        // A task starts only where there is a place for it.
+        let (tx, _rx) = mpsc::channel(1);
+        while shared.working_rooms() > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        for n in 0..MAX_ROOMS {
+            let (cancel, _) = watch::channel(false);
+            shared.rooms.lock().unwrap().insert(format!("dd{n}"), RoomHandle { topic: String::new(), role: "opened", tx: tx.clone(), state: None, cancel, from: None });
+        }
+        assert!(waiting_command(&shared, &request("go", &[("room", "aa0")])).await.unwrap_err().to_string().contains("already in 2 rooms"));
+        shared.rooms.lock().unwrap().remove("dd0");
+        assert!(waiting_command(&shared, &request("go", &[("room", "aa0")])).await.unwrap().contains("a task from \"Laptop\""));
+    }
+
+    #[tokio::test]
+    async fn the_split_a_go_is_for_is_shown() {
+        let _home = Home::new();
+        let shared = daemon("full").await;
+        let (tx, mut rx) = mpsc::channel(4);
+        let (state_tx, state) = watch::channel(RoomState::Approval("#1 Mac: backend".into(), "      | - Mac: backend".into()));
+        let (cancel, _cancelled) = watch::channel(false);
+        shared.rooms.lock().unwrap().insert("aa11".into(), RoomHandle { topic: "Plan".into(), role: "opened", tx, state: Some(state), cancel, from: None });
+        let all = command(&shared, &request("rooms", &[("room", "aa11")])).unwrap();
+        assert!(all.contains("| #1 Mac: backend") && all.contains("the proposal in full\n      | - Mac: backend"), "{all}");
+        let go = request("go", &[("room", "aa11")]);
+        let (answer, _) = tokio::join!(waiting_command(&shared, &go), async {
+            assert!(matches!(rx.recv().await, Some(RoomEvent::Go(_))));
+            state_tx.send(RoomState::Running).unwrap();
+        });
+        assert!(answer.unwrap().ends_with("The split:\n#1 Mac: backend"));
+        assert!(waiting_command(&shared, &go).await.is_err());
     }
 
     #[tokio::test]
@@ -2344,6 +2511,13 @@ mod peer_tests {
         while !matches!(tokio::time::timeout(Duration::from_secs(20), to_laptop.recv()).await.unwrap().unwrap(), Msg::Say { .. }) {}
         let args = home.read("fake-args.log");
         assert!(args.contains("--tools Read,Grep,Glob") && !args.contains("--permission-mode"), "{args}");
+        assert!(!command(&shared, &request("status", &[])).unwrap().contains("work ask"));
+        // Where its work waits for a go, a question is said to read only, because it does.
+        command(&shared, &request("trust", &[("name", "Laptop"), ("rights", "full"), ("work", "ask")])).unwrap();
+        assert!(command(&shared, &request("status", &[])).unwrap().contains("level 1 rights full work ask"));
+        apply(&shared, &id(3), NET, &laptop, invitation("bb22", "ask", "When?")).unwrap();
+        let text = command(&shared, &request("accept", &[("room", "bb22")])).unwrap();
+        assert!(text.contains(": a question of \"Laptop\", where it only reads here."), "{text}");
     }
 
     #[tokio::test]
