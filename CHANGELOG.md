@@ -2,7 +2,9 @@
 
 Notes for versions before 0.6.2 are on the [releases page](https://github.com/kn0sti/agora-mesh/releases).
 
-## Unreleased
+## 0.7.0
+
+What happens to the work is easier to follow, and what git could not find out is no longer told as if it were not there. 0.6.1, 0.6.2 and 0.7.0 work together, so you can update one machine after the other. After the update run `agora stop` once: the old daemon goes on until then.
 
 ### Added
 
@@ -12,10 +14,13 @@ Notes for versions before 0.6.2 are on the [releases page](https://github.com/kn
 ### Changed
 
 - The report on a package that ends as blocked now comes with what git says about its branch too, as one that is done always did.
+- `agora discuss`, `ask` and `delegate` are refused in a repository that git cannot read. Before, they went on without the project and did not say so. `--project none` leaves it out.
 
 ### Fixed
 
-- A git that hangs, for example because a clone is on a drive that does not answer, no longer stops the whole daemon when a package is reported or taken over. It is given up after 20 seconds, and the report says so.
+- **Takeover:** if the machine that takes a package over could not reach origin, its session was told that origin has no branch for the package and that nothing was pushed, and to start from the plan. It is now told that this is not known, and to fetch before it starts. "Origin has no branch" is said only if origin answered that.
+- **"Could not look" is not "not there"** in other places either: the line `Checked on <peer>: …` no longer says that there is no branch, that commits are not pushed, or nothing about changed files, if git could not read them. A session is no longer told that its machine has no clone of the project if one of the registered clones could not be read, and `agora project list` says which. `agora memory` no longer calls a damaged memory empty, and `agora setup` makes no new identity if `state.json` is there and cannot be read.
+- A git that hangs, for example because a clone is on a drive that does not answer, no longer stops the whole daemon when a package is reported or taken over, when a room is joined or opened, or when `agora project` looks at the clones. It is given up after 20 seconds, and the report says so.
 - A commit subject with a carriage return in it could split the line that git's findings are on.
 
 ## 0.6.2

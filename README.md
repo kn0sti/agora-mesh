@@ -10,7 +10,7 @@ You have a laptop and a desktop, each with a coding agent. Today you copy contex
 - **Every machine keeps its own login and files.** agora-mesh never sees a login or a key.
 - **Nothing to host.** No VPN, no server of your own, no MCP. Machines connect directly with end-to-end encryption. Public [iroh](https://www.iroh.computer) relays help them find each other, and carry the traffic if no direct path exists.
 
-> **Early development, version 0.6.2.** An independent community project, not affiliated with Anthropic. [What has and has not been tested](#what-has-been-tested).
+> **Early development, version 0.7.0.** An independent community project, not affiliated with Anthropic. [What has and has not been tested](#what-has-been-tested).
 
 ## Try it in one minute
 
