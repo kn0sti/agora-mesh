@@ -46,7 +46,13 @@ impl Home {
 impl Drop for Home {
     fn drop(&mut self) {
         HOME.with(|h| *h.borrow_mut() = None);
-        let _ = std::fs::remove_dir_all(&self.0);
+        // A session that is just being ended can still write into it.
+        for _ in 0..50 {
+            if std::fs::remove_dir_all(&self.0).is_ok() || !self.0.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 }
 
