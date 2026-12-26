@@ -504,6 +504,11 @@ fn leave_session() -> Result<()> {
     if std::env::var_os(session::SESSION_ID).is_none() {
         return Ok(());
     }
+    unsafe extern "C" {
+        fn setpgid(pid: i32, group: i32) -> i32;
+    }
+    // Out of the group of a script that goes on. It fails for one that `setsid` started, which has a group of its own.
+    let _ = unsafe { setpgid(0, 0) };
     let mut again = std::process::Command::new(std::env::current_exe()?);
     Err(again.args(std::env::args_os().skip(1)).env_remove(session::SESSION_ID).exec()).context("starting the daemon without the ID of a session")
 }
