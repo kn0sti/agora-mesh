@@ -337,11 +337,15 @@ pub fn handover_note(who: &str, branch: &Branch, f: &BranchFacts) -> String {
     note
 }
 
-/// Fetches one branch from origin. Changes the remote-tracking ref of that
-/// branch and nothing else: no tags, no submodules. Returns whether origin has
-/// the branch and gave it before `until`.
+/// Fetches one branch from origin. Returns whether origin has the branch and
+/// gave it before `until`.
 fn fetch(dir: &Path, branch: &Branch, until: Instant) -> bool {
-    let refspec = format!("+{}:{}", branch.local(), branch.remote());
+    fetch_refs(dir, &branch.local(), &branch.remote(), until)
+}
+
+/// Changes the remote-tracking refs `to` and nothing else: no tags, no submodules.
+fn fetch_refs(dir: &Path, from: &str, to: &str, until: Instant) -> bool {
+    let refspec = format!("+{from}:{to}");
     git_bytes(dir, &["fetch", "-q", "--no-tags", "--no-recurse-submodules", "--", "origin", &refspec], until).is_some()
 }
 
@@ -434,13 +438,36 @@ impl std::fmt::Display for Worked {
 /// How many files a result names. It says how many more there are.
 const MAX_OVERLAPS: usize = 20;
 
-/// The files `branch` has changed on origin since it parted from the other one.
-fn changed_files(dir: &Path, branch: &Branch, other: &Branch, until: Instant) -> Option<BTreeSet<Vec<u8>>> {
+/// How many branches of other rooms count, the newest first. Their commits become
+/// arguments of git, and on Windows all of these may have 32,000 characters.
+const MAX_EARLIER: usize = 500;
+
+/// The last commits of the branches that other rooms have on origin. Asked before
+/// the work of `room` begins, it is what no session of this room has made. Later
+/// that could not be told: a new room can go on from the branches of this one.
+/// Origin may take as long as `limit`, and so may this clone. If origin does not
+/// answer, what the clone knows from before is earlier work all the same.
+pub fn earlier_work(dir: &Path, room: &str, limit: Duration) -> Vec<String> {
+    fetch_refs(dir, "refs/heads/agora/*", "refs/remotes/origin/agora/*", Instant::now() + limit);
+    let count = format!("--count={MAX_EARLIER}");
+    let list = ["for-each-ref", "--sort=-committerdate", &count, "--format=%(objectname) %(refname)", "refs/remotes/origin/agora/"];
+    let refs = git(dir, &list, Instant::now() + limit).unwrap_or_default();
+    let own = format!("refs/remotes/origin/agora/{room}/");
+    refs.lines().filter_map(|l| l.split_once(' ')).filter(|(_, name)| !name.starts_with(&own)).map(|(commit, _)| commit.to_string()).collect()
+}
+
+/// The files `branch` has changed on origin since it parted from the other one, and from `earlier` work.
+fn changed_files(dir: &Path, branch: &Branch, other: &Branch, earlier: &[String], until: Instant) -> Option<BTreeSet<Vec<u8>>> {
     let (tip, other) = (branch.remote(), other.remote());
     // If the other peer's clone was behind, what the main branch got meanwhile is not a change of this branch.
     // A branch that was merged into the main branch already would seem to have changed nothing.
     let main = main_tip(dir, until).filter(|main| git_bytes(dir, &["merge-base", "--is-ancestor", &tip, main], until).is_none());
-    let base = git(dir, &["merge-base", &tip, &other, main.as_deref().unwrap_or(&other)], until)?;
+    let parted = [&tip, &other, main.as_deref().unwrap_or(&other)];
+    let parted_from_all: Vec<&str> = ["merge-base", "--all"].into_iter().chain(parted).chain(earlier.iter().map(String::as_str)).collect();
+    // If there are several such commits, the branch has merged them. A file where it took the side of one of them would then
+    // seem to be as it was, so the earlier work counts as a change of this branch: rather one file too many.
+    let base = git(dir, &parted_from_all, until).filter(|bases| !bases.contains('\n'));
+    let base = base.or_else(|| git(dir, &[&["merge-base"], &parted[..]].concat(), until))?;
     // A renamed file counts under both names: a change to the old one by somebody else is in its way.
     let names = git_bytes(dir, &["diff-tree", "-r", "-z", "--name-only", "--no-renames", &base, &tip, "--"], until)?;
     Some(names.split(|b| *b == 0).filter(|n| !n.is_empty()).map(<[u8]>::to_vec).collect())
@@ -448,9 +475,10 @@ fn changed_files(dir: &Path, branch: &Branch, other: &Branch, until: Instant) ->
 
 /// What the result of a work phase says about files that were changed on more
 /// than one branch. Only what is on origin can be compared; what is not there
-/// is named, so that nobody takes it for free of overlaps. Origin may take as
-/// long as `limit`, however many branches there are, and so may the comparison.
-pub fn overlap_note(dir: &Path, branches: &[Worked], limit: Duration) -> String {
+/// is named, so that nobody takes it for free of overlaps. `earlier` is what
+/// `earlier_work` said before the work began. Origin may take as long as `limit`,
+/// however many branches there are, and so may the comparison.
+pub fn overlap_note(dir: &Path, branches: &[Worked], earlier: &[String], limit: Duration) -> String {
     let until = Instant::now() + limit;
     let (there, mut missing): (Vec<_>, Vec<_>) = branches.iter().partition(|b| fetch(dir, &b.branch, until));
     // Two at a time: with a third one that holds the work of the first, the first would seem to have changed nothing.
@@ -459,7 +487,7 @@ pub fn overlap_note(dir: &Path, branches: &[Worked], limit: Duration) -> String 
     let until = Instant::now() + limit;
     for (i, a) in there.iter().enumerate() {
         for (j, b) in there.iter().enumerate().skip(i + 1) {
-            let (Some(by_a), Some(by_b)) = (changed_files(dir, &a.branch, &b.branch, until), changed_files(dir, &b.branch, &a.branch, until)) else {
+            let (Some(by_a), Some(by_b)) = (changed_files(dir, &a.branch, &b.branch, earlier, until), changed_files(dir, &b.branch, &a.branch, earlier, until)) else {
                 missing.extend([*a, *b]);
                 continue;
             };
@@ -510,7 +538,7 @@ mod branch_tests {
     }
 
     fn overlap_note(dir: &Path, branches: &[Worked]) -> String {
-        super::overlap_note(dir, branches, GIT_TIMEOUT)
+        super::overlap_note(dir, branches, &[], GIT_TIMEOUT)
     }
 
     #[test]
@@ -607,6 +635,7 @@ mod branch_tests {
         hangs_at(&mac.local(), &mut |limit| assert_eq!(commits.look(Instant::now() + limit), None));
         hangs_at(&mac.local(), &mut |limit| assert_eq!(branch_facts(&clone, mac, Instant::now() + limit).head, Found::Unknown));
         hangs_at("objects/info/alternates", &mut |limit| assert!(!fetch(&clone, mac, Instant::now() + limit)));
+        hangs_at("packed-refs", &mut |limit| assert!(earlier_work(&clone, "1111", limit).is_empty()));
         hangs_at("HEAD", &mut |limit| assert_eq!(locate_until(&clone, Instant::now() + limit), Found::Unknown));
         hangs_at("HEAD", &mut |limit| {
             let note = origin_note(&clone, &Branch::of("0a1b", "Nobody"), limit);
@@ -614,7 +643,7 @@ mod branch_tests {
         });
         // The branches were fetched, and then the comparison hangs.
         hangs_at("refs/remotes/origin/HEAD", &mut |limit| {
-            let note = super::overlap_note(&clone, &branches, limit);
+            let note = super::overlap_note(&clone, &branches, &[], limit);
             assert!(note.starts_with("Checked on origin: whether a file was changed on more than one branch is not known.\nThis is incomplete."), "{note}");
         });
         assert_eq!(overlap_note(&clone, &branches), "Checked on origin: no file was changed on more than one branch.");
@@ -807,7 +836,11 @@ mod branch_tests {
 
     /// The branch of a peer in the room, starting at `from`, with one commit.
     fn work_of(origin: &Path, peer: &str, from: &str, files: &[(&str, Option<&str>)]) -> Worked {
-        let branch = Branch::of("0a1b", peer);
+        work_in("0a1b", origin, peer, from, files)
+    }
+
+    fn work_in(room: &str, origin: &Path, peer: &str, from: &str, files: &[(&str, Option<&str>)]) -> Worked {
+        let branch = Branch::of(room, peer);
         git(origin, &["checkout", "-q", "-B", &branch.to_string(), from]);
         commit(origin, "Work", files);
         Worked { branch, peers: vec![peer.to_string()], pushed: true }
@@ -868,6 +901,128 @@ This is incomplete. Compared as on origin, but the last report does not say that
         commit(&origin, "From nothing", &[]);
         let note = overlap_note(&clone, &[mac, Worked { branch: Branch::of("0a1b", "Other"), peers: vec!["Other".into()], pushed: true }]);
         assert!(note.starts_with(unknown) && note.ends_with(": `agora/0a1b/mac` of Mac (taken over by Desktop), `agora/0a1b/other` of Other."), "{note}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// An origin where two peers changed `shared` in the room 1111, and nobody merged it, with a clone
+    /// that knows the main branch, and what `earlier_work` says there before the room 0a1b works.
+    fn after_a_room(name: &str) -> (PathBuf, PathBuf, PathBuf, Vec<String>) {
+        let (root, clone) = origin_and_clone(name);
+        let origin = root.join("origin");
+        git(&origin, &["checkout", "-q", "-B", "main"]);
+        commit(&origin, "Files", &[("shared", Some("main"))]);
+        git(&clone, &["fetch", "-q", "origin", "main:refs/remotes/origin/main"]);
+        git(&clone, &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]);
+        work_in("1111", &origin, "Mac", "main", &[("shared", Some("Mac"))]);
+        // Git names the newer of two commits first, and counts in seconds.
+        std::thread::sleep(Duration::from_millis(1100));
+        work_in("1111", &origin, "Laptop", "main", &[("shared", Some("Laptop"))]);
+        let earlier = earlier_work(&clone, "0a1b", GIT_TIMEOUT);
+        (root, origin, clone, earlier)
+    }
+
+    /// What a session does with `git fetch`.
+    fn fetch_all(clone: &Path) {
+        git(clone, &["fetch", "-q", "origin", "+refs/heads/*:refs/remotes/origin/*"]);
+    }
+
+    const NONE: &str = "Checked on origin: no file was changed on more than one branch.";
+
+    fn files_in(note: &str) -> Vec<&str> {
+        note.lines().filter_map(|l| l.strip_prefix("- ")).collect()
+    }
+
+    #[test]
+    fn the_unmerged_work_of_an_earlier_room_is_no_change_of_this_one() {
+        let (root, origin, clone, earlier) = after_a_room("earlier");
+        let note = |branches: &[Worked], earlier: &[String]| super::overlap_note(&clone, branches, earlier, GIT_TIMEOUT);
+        // Each goes on from its own branch of the earlier room, and changes nothing.
+        let [mac, laptop] = ["Mac", "Laptop"].map(|peer| work_of(&origin, peer, &format!("agora/1111/{}", peer.to_lowercase()), &[]));
+        assert_eq!(note(&[mac.clone(), laptop.clone()], &earlier), NONE);
+        // As it was up to 0.7.0, and still is if nothing is known of earlier rooms.
+        assert_eq!(files_in(&note(&[mac.clone(), laptop.clone()], &[])), ["\"shared\": Mac, Laptop"]);
+        // It takes nothing from the peers, so the version of a peer makes no difference. This is one whose report says nothing of its branch.
+        let old = Worked { pushed: false, ..laptop.clone() };
+        let with_old = note(&[mac, old], &earlier);
+        assert!(with_old.starts_with("Checked on origin: in what could be compared, no file was") && with_old.contains("`agora/0a1b/laptop` of Laptop."), "{with_old}");
+
+        // What they do change is named: a file of the earlier room, also where one takes its change back, and a new one.
+        let mac = work_of(&origin, "Mac", "agora/1111/mac", &[("shared", Some("main")), ("new", Some("Mac")), ("mac", Some("x"))]);
+        let laptop = work_of(&origin, "Laptop", "agora/1111/laptop", &[("shared", Some("more")), ("new", Some("Laptop"))]);
+        assert_eq!(files_in(&note(&[mac, laptop], &earlier)), ["\"new\": Mac, Laptop", "\"shared\": Mac, Laptop"]);
+
+        // The branches of the room itself are no earlier work. What the clone knows counts if origin does not answer.
+        let sorted = |mut commits: Vec<String>| {
+            commits.sort();
+            commits
+        };
+        git(&clone, &["remote", "set-url", "origin", &root.join("gone").to_string_lossy()]);
+        assert_eq!((earlier.len(), sorted(earlier_work(&clone, "0a1b", GIT_TIMEOUT))), (2, sorted(earlier)));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_earlier_room_can_go_on_while_this_one_works() {
+        let (root, origin, clone, _) = after_a_room("goes-on");
+        work_in("1111", &origin, "Mac", "agora/1111/mac", &[("second", Some("1111"))]);
+        let earlier = earlier_work(&clone, "0a1b", GIT_TIMEOUT);
+        let note = |branches: &[Worked]| super::overlap_note(&clone, branches, &earlier, GIT_TIMEOUT);
+        // This branch starts before the last commit of the earlier one, and the earlier one goes on meanwhile.
+        let mac = work_of(&origin, "Mac", "agora/1111/mac~1", &[("second", Some("Mac")), ("third", Some("Mac"))]);
+        work_in("1111", &origin, "Mac", "agora/1111/mac", &[("third", Some("1111"))]);
+        fetch_all(&clone);
+        let laptop = work_of(&origin, "Laptop", "agora/1111/laptop", &[("second", Some("Laptop")), ("third", Some("Laptop"))]);
+        assert_eq!(files_in(&note(&[mac, laptop.clone()])), ["\"second\": Mac, Laptop", "\"third\": Mac, Laptop"]);
+        // Whose work it is that came to origin since cannot be told, so it counts: one file too many, not one too few.
+        let mac = work_of(&origin, "Mac", "agora/1111/mac", &[]);
+        assert_eq!(files_in(&note(&[mac, laptop])), ["\"third\": Mac, Laptop"]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_later_room_that_goes_on_from_this_one_hides_nothing() {
+        let (root, origin, clone, earlier) = after_a_room("later");
+        let note = |branches: &[Worked], earlier: &[String]| super::overlap_note(&clone, branches, earlier, GIT_TIMEOUT);
+        let both = ["Mac", "Laptop"].map(|peer| work_of(&origin, peer, &format!("agora/1111/{}", peer.to_lowercase()), &[("new", Some(peer))]));
+        // The later room begins before this one compares, and the earlier one takes over what this one did.
+        let before_later = earlier_work(&clone, "2222", GIT_TIMEOUT);
+        let later = ["Mac", "Laptop"].map(|peer| work_in("2222", &origin, peer, &format!("agora/0a1b/{}", peer.to_lowercase()), &[]));
+        work_in("1111", &origin, "Mac", "agora/0a1b/mac", &[]);
+        fetch_all(&clone);
+        assert_eq!(files_in(&note(&both, &earlier)), ["\"new\": Mac, Laptop"]);
+        // Asked only now, git would take that for earlier work. This is why it is asked before.
+        assert_eq!(note(&both, &earlier_work(&clone, "0a1b", GIT_TIMEOUT)), NONE);
+        assert_eq!(note(&later, &before_later), NONE);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_earlier_room_can_be_merged_before_or_meanwhile() {
+        let (root, origin, clone, earlier) = after_a_room("merged");
+        let note = |branches: &[Worked]| super::overlap_note(&clone, branches, &earlier, GIT_TIMEOUT);
+        let merge = |onto: &str, how: &[&str], branch: &str| {
+            git(&origin, &["checkout", "-q", onto]);
+            git(&origin, &[&["-c", "user.name=t", "-c", "user.email=t@example.org", "merge", "-q", "--no-ff", "-m", "Merge"], how, &[branch]].concat());
+        };
+        // One starts from the main branch, which has the earlier room by now, and the other from a branch of that room.
+        merge("main", &[], "agora/1111/mac");
+        merge("main", &["-X", "ours"], "agora/1111/laptop");
+        let mac = work_of(&origin, "Mac", "main", &[("mac", Some("x"))]);
+        let laptop = work_of(&origin, "Laptop", "agora/1111/laptop", &[("shared", Some("more"))]);
+        // This clone does not know what the main branch got. It could be Mac who did it.
+        assert_eq!(files_in(&note(&[mac.clone(), laptop.clone()])), ["\"shared\": Mac, Laptop"]);
+        fetch_all(&clone);
+        assert_eq!(note(&[mac, laptop.clone()]), NONE);
+
+        // One of them merges the two in this room, and keeps its own side of the file: the change of the other is in its way.
+        git(&clone, &["update-ref", "refs/remotes/origin/main", "refs/remotes/origin/main~2"]);
+        for (one, other) in [("Mac", "Laptop"), ("Laptop", "Mac")] {
+            let [from, others] = [one, other].map(|peer| Branch::of("1111", peer).to_string());
+            let merges = work_of(&origin, one, &from, &[]);
+            merge(&merges.branch.to_string(), &["-X", "ours"], &others);
+            let changes = work_of(&origin, other, &others, &[("shared", Some("more"))]);
+            assert_eq!(files_in(&note(&[merges, changes])), [format!("\"shared\": {one}, {other}")]);
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 

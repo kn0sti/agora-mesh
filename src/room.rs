@@ -575,6 +575,8 @@ struct Opener {
     plan: String,
     /// The branches of the work phase.
     branches: Vec<Worked>,
+    /// Where the branches of other rooms were when it began.
+    earlier: Vec<String>,
     started: std::time::Instant,
     /// Contributions and reports that arrived while our own session was busy.
     deferred: VecDeque<RoomEvent>,
@@ -716,6 +718,7 @@ pub async fn run_opener(
         others,
         plan: String::new(),
         branches: vec![],
+        earlier: vec![],
         started,
         deferred: VecDeque::new(),
         cancel,
@@ -929,8 +932,8 @@ The room is closed now and no work phase follows, because no split of work was a
         if !self.has_project || self.branches.len() < 2 {
             return Ok((reason, result));
         }
-        let (dir, branches) = (self.work_dir.clone(), std::mem::take(&mut self.branches));
-        let note = tokio::task::spawn_blocking(move || project::overlap_note(&dir, &branches, GIT_TIMEOUT)).await;
+        let (dir, branches, earlier) = (self.work_dir.clone(), std::mem::take(&mut self.branches), std::mem::take(&mut self.earlier));
+        let note = tokio::task::spawn_blocking(move || project::overlap_note(&dir, &branches, &earlier, GIT_TIMEOUT)).await;
         let note = note.unwrap_or_else(|e| format!("The branches were not compared: {e}"));
         Ok((reason, format!("{result}\n\n{note}")))
     }
@@ -992,6 +995,14 @@ The room is closed now and no work phase follows, because no split of work was a
         let list = pkgs.iter().map(|p| format!("#{} {}: {} (branch {})", p.id, self.participant(&p.owner).name, p.title, p.branch)).collect::<Vec<_>>().join("\n");
         let me = self.me.clone();
         self.publish(&me, "WORK", &format!("Work phase. Packages:\n{list}"), None);
+        if self.has_project {
+            let (dir, room) = (self.work_dir.clone(), self.room_id.clone());
+            self.earlier = tokio::task::spawn_blocking(move || project::earlier_work(&dir, &room, GIT_TIMEOUT)).await.unwrap_or_default();
+            // Stopped meanwhile: nobody is sent a package any more.
+            if let Some(why) = *self.cancel.borrow() {
+                bail!("{why}");
+            }
+        }
         self.session.timeout = self.work_timeout();
         let before = self.total_tokens();
         loop {
@@ -2277,13 +2288,15 @@ This is incomplete. Compared as on origin, but the last report does not say that
 
     #[tokio::test]
     async fn the_peers_are_told_why_the_room_was_stopped() {
-        for (kind, why) in [("PANIC", "room stopped by `agora panic`"), ("STOP", "the daemon of the machine that opened the room was stopped")] {
+        let panic = "room stopped by `agora panic`";
+        for (kind, why) in [("PANIC", panic), ("EARLY PANIC", panic), ("STOP", "the daemon of the machine that opened the room was stopped")] {
             let home = Home::new().with_fake_sessions_that("FAKE_SPLIT = \"1\"");
             assert_eq!(a_work_phase(&home, kind, "").await, why);
         }
     }
 
-    /// A room in which peer 2 reports this on its package, or its work is stopped here. Returns the result.
+    /// A room in which peer 2 reports this on its package, or its work is stopped here, with
+    /// "EARLY PANIC" before a package is sent. Returns the result.
     async fn a_work_phase(home: &Home, kind: &str, report: &str) -> String {
         let (origin, clone) = (home.0.join("origin"), home.0.join("clone"));
         for dir in [&origin, &clone] {
@@ -2306,6 +2319,7 @@ This is incomplete. Compared as on origin, but the last report does not say that
         let (state, _states) = watch::channel(RoomState::Running);
         let (cancel, cancelled) = watch::channel(None);
         let work = WorkOptions { approve: false, minutes: 1, tokens: 0 };
+        let pipe = clone.join(".git/objects/info/alternates");
         let project = Some(("example.org/shop".to_string(), clone));
         tokio::spawn(run_opener(shared.clone(), "cc33".into(), "Build it".into(), vec![mac], 3, 1_000_000, false, None, None, work, project, rx, state, cancelled));
         let mut n = 0;
@@ -2319,8 +2333,21 @@ This is incomplete. Compared as on origin, but the last report does not say that
             match tokio::time::timeout(Duration::from_secs(20), sent.recv()).await.expect("the room goes on").unwrap() {
                 Msg::Discuss { seq: 1, .. } => say("KNOWN_MISSING", "Nothing.", None),
                 Msg::Discuss { seq: 3, .. } => say("PROPOSAL", "Do it.", None),
-                Msg::Discuss { kind, .. } if kind == "SPLIT_WORK" => say("CONSENSUS", "Agreed.", None),
+                Msg::Discuss { kind: said, .. } if said == "SPLIT_WORK" => {
+                    // Git waits at a pipe that nobody writes into, when it is asked about earlier rooms.
+                    if kind == "EARLY PANIC" {
+                        assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+                    }
+                    say("CONSENSUS", "Agreed.", None);
+                }
+                Msg::Discuss { kind: said, .. } if said == "WORK" && kind == "EARLY PANIC" => {
+                    cancel.send(Some(Stop::Panic)).unwrap();
+                    let pipe = pipe.clone();
+                    let go_on = move || (std::fs::File::options().write(true).open(&pipe).unwrap(), std::fs::remove_file(&pipe).unwrap());
+                    tokio::task::spawn_blocking(go_on).await.unwrap();
+                }
                 Msg::Work { package, .. } => {
+                    assert_ne!(kind, "EARLY PANIC");
                     assert!(shared.takes_progress("cc33", &id(2)));
                     if let Some(why) = [("PANIC", Stop::Panic), ("STOP", Stop::Daemon)].iter().find(|(k, _)| *k == kind).map(|(_, why)| *why) {
                         cancel.send(Some(why)).unwrap();
@@ -2333,7 +2360,7 @@ This is incomplete. Compared as on origin, but the last report does not say that
                 }
                 Msg::RoomClose { result, panic, .. } => {
                     assert!(!shared.takes_progress("cc33", &id(2)));
-                    assert_eq!(panic, kind == "PANIC");
+                    assert_eq!(panic, kind.ends_with("PANIC"));
                     return result;
                 }
                 _ => {}

@@ -17,6 +17,7 @@ Notes for versions before 0.6.2 are on the [releases page](https://github.com/kn
 - **What a command of a session left running ends with the session, on Linux.** A command in the background whose shell had ended was not found by `agora panic`, `agora stop` and the end of a room, and could still commit and push. Now every session has an ID of its own (`AGORA_SESSION_ID`), and all that was started with it is ended. That includes what was meant to go on, with `nohup` or in `tmux` for example: start such things yourself. On a Mac this is still not found.
 - **On Windows a session ends with everything it started.** Only the agent itself was ended, and a command that it was running went on. If the daemon dies, its sessions now end too.
 - A daemon that a command starts no longer ends when that command is stopped with Ctrl-C.
+- **Files changed on more than one branch:** a room whose branches start from the unmerged work of an earlier room also named files that nobody had touched in it. What was on the branches of other rooms on origin when the work phase began no longer counts as a change of this room. Where that is in doubt, for example because a branch merged the earlier work with something else, it still counts: rather a file too many than one too few. Only the machine that opens the room needs 0.8.0 for that.
 
 ## 0.7.0
 

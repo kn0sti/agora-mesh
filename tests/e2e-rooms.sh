@@ -275,6 +275,15 @@ check "a result says so when the branches could not be compared" 'grep -q "^Chec
 check "a room without a project says nothing about files" '! grep -q "Checked on origin" "$T/out8b"'
 b block remove "Zorvex" >/dev/null
 
+# The next room goes on from these branches, which nobody merged, and changes no file.
+a stop >/dev/null; b stop >/dev/null; sleep 1
+export FAKE_COMMIT=2; a status >/dev/null; b status >/dev/null; unset FAKE_COMMIT; both_online
+(cd "$T/repo8kA" && a discuss "Go on from there" --with Heimserver --turns 3 > "$T/out8k2" 2>&1)
+ROOM8K2="$(ls -t "$T/a/rooms" | head -1)"
+goes_on() { git -C "$T/origin8k.git" merge-base --is-ancestor "agora/$ROOM8K/$1" "agora/$ROOM8K2/$1"; }
+check "what an earlier room left unmerged is no change of the next one" 'goes_on mac && goes_on heimserver && grep -q "^Checked on origin: no file was changed on more than one branch\.$" "$T/out8k2"'
+rm -f "$T/repo8kA/wip.txt" "$T/repo8kB/wip.txt"
+
 # 8l. A package that ends as blocked comes with what git says as well, so the
 # result does not take a branch for compared when its machine kept a commit.
 # With AGORA_PROGRESS_EVERY=0 nobody is told of commits.
@@ -322,7 +331,7 @@ check "its room still closes with a result" 'grep -q "closed: work finished with
 if [ "$fail" = 0 ]; then
   echo "ALL PASSED"
 else
-  for f in out1 out2 out2b out3 out4 out4b out5 out6 out6b out7 out8 out8b out8c out8c2 out8c4 out8d2 out8e out8f out8g out8h out8i out8i2 out8j out8k out8l out9 out10; do echo "--- $f"; cat "$T/$f" 2>/dev/null; done
+  for f in out1 out2 out2b out3 out4 out4b out5 out6 out6b out7 out8 out8b out8c out8c2 out8c4 out8d2 out8e out8f out8g out8h out8i out8i2 out8j out8k out8k2 out8l out9 out10; do echo "--- $f"; cat "$T/$f" 2>/dev/null; done
   echo "--- daemon log a"; tail -15 "$T/a/daemon.log"
   echo "--- daemon log b"; tail -15 "$T/b/daemon.log"
   [ -n "${LOG8:-}" ] && { echo "--- room log 8"; cat "$LOG8"; }
