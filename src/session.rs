@@ -52,8 +52,14 @@ async fn stopped(cancel: &mut Stopped) -> Stop {
     }
 }
 
+/// The variable with the ID of a session, for what has no other tie to it any more; see `end`.
+pub const SESSION_ID: &str = "AGORA_SESSION_ID";
+
 pub struct Session {
     child: Child,
+    /// The entry with this session's ID in the environment of all that came from it.
+    #[cfg(unix)]
+    mark: String,
     cancel: Stopped,
     /// Set once the process was killed; its output can no longer be trusted.
     dead: bool,
@@ -219,11 +225,20 @@ fn processes_from_ps() -> Vec<Process> {
     String::from_utf8_lossy(&out).lines().filter_map(line).collect()
 }
 
+/// Whether a process was started with exactly this entry in its environment.
+/// Linux shows a user that of their own processes only, and a Mac has no /proc.
+#[cfg(unix)]
+fn has_mark(pid: i32, mark: &str) -> bool {
+    std::fs::read(format!("/proc/{pid}/environ")).is_ok_and(|all| all.split(|b| *b == 0).any(|entry| entry == mark.as_bytes()))
+}
+
 /// Ends the process `root`, which leads a process group, and all that came from
 /// it. Its group alone is not enough: Claude Code gives every command a group
-/// of its own. Not found is only what a command left running when it ended.
+/// of its own. What a command left running when it ended has another parent
+/// now, but it still has the session's `mark`. The daemon has none, and every
+/// other session has one of its own, also one that this session started.
 #[cfg(unix)]
-fn end(root: i32) {
+fn end(root: i32, mark: &str) {
     unsafe extern "C" {
         fn kill(pid: i32, signal: i32) -> i32;
     }
@@ -236,6 +251,7 @@ fn end(root: i32) {
     // Stopped before it is killed: a process that runs can start others, and
     // the children of one that has ended belong to another parent.
     send(root, SIGSTOP);
+    let mut quiet = 0;
     for _ in 0..20 {
         let before = found.len();
         let all = processes();
@@ -252,7 +268,19 @@ fn end(root: i32) {
                 }
             }
         }
-        if found.len() == before {
+        // Each is stopped as soon as its mark is read, before its number can belong to another process.
+        let left = all.iter().filter(|(pid, ..)| *pid > 1 && !found.contains(pid) && has_mark(*pid, mark));
+        let left: Vec<&Process> = left.inspect(|(pid, ..)| send(*pid, SIGSTOP)).collect();
+        // One whose parent is among them is found in the next round, after its parent.
+        for (pid, _, group) in left.iter().filter(|(_, of, _)| !left.iter().any(|(pid, ..)| pid == of)) {
+            found.push(*pid);
+            if group == pid {
+                groups.push(*pid);
+            }
+        }
+        // Twice, because a process has no environment for a moment while it becomes another program.
+        quiet = if found.len() == before { quiet + 1 } else { 0 };
+        if quiet == 2 {
             break;
         }
     }
@@ -362,14 +390,18 @@ impl Session {
     }
 
     fn spawn(mut cmd: Command, dir: &Path, cancel: Stopped, stderr: Stdio) -> Result<Session> {
-        // Its own process group, for what is still there when its parent has ended; see `end`.
+        // Its own process group and its own ID, for what is still there when its parent has ended; see `end`.
         #[cfg(unix)]
-        cmd.process_group(0);
+        let id = format!("{:032x}", rand::random::<u128>());
+        #[cfg(unix)]
+        cmd.process_group(0).env(SESSION_ID, &id);
         let mut child = cmd.current_dir(dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(stderr).kill_on_drop(true).spawn()?;
         let stdin = child.stdin.take().ok_or_else(|| anyhow!("no stdin"))?;
         let stdout = child.stdout.take().ok_or_else(|| anyhow!("no stdout"))?;
         Ok(Session {
             child,
+            #[cfg(unix)]
+            mark: format!("{SESSION_ID}={id}"),
             cancel,
             dead: false,
             stdin,
@@ -452,7 +484,7 @@ impl Session {
     fn kill(&mut self) {
         #[cfg(unix)]
         if let Some(pid) = self.child.id() {
-            end(pid as i32);
+            end(pid as i32, &self.mark);
         }
         let _ = self.child.start_kill();
         self.dead = true;
@@ -940,7 +972,7 @@ mod tests {
         for all in [processes(), processes_from_ps()] {
             assert!(all.contains(&(pid, me, pid)) && all.iter().any(|(pid, ..)| *pid == me), "{all:?}");
         }
-        end(pid);
+        end(pid, "a mark that no process has");
         assert!(!child.wait().unwrap().success());
     }
 
@@ -969,7 +1001,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         assert!(!written().contains(&0), "{:?}", written());
-        end(root.id() as i32);
+        end(root.id() as i32, "a mark that no process has");
         assert!(!root.wait().unwrap().success());
         let before = written();
         std::thread::sleep(Duration::from_millis(500));
@@ -977,6 +1009,61 @@ mod tests {
         assert!(other.try_wait().unwrap().is_none(), "a process that is none of the session's was ended");
         other.kill().unwrap();
         other.wait().unwrap();
+    }
+
+    /// Which of the files grow, within a time in which each process that writes one does it several times.
+    #[cfg(target_os = "linux")]
+    fn growing(home: &crate::testing::Home, files: &[&'static str], within: Duration) -> Vec<&'static str> {
+        let written = || files.iter().map(|file| home.read(file).len()).collect::<Vec<_>>();
+        let before = written();
+        std::thread::sleep(within);
+        files.iter().zip(before.iter().zip(written())).filter(|(_, (before, now))| *before < now).map(|(file, _)| *file).collect()
+    }
+
+    // On a Mac what a command left running cannot be found.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn what_a_command_left_running_ends_with_its_own_session() {
+        let home = crate::testing::Home::new();
+        let half_a_second = Duration::from_millis(500);
+        // Each writes to a file with its name until the directory is gone, or for a minute. The shell that starts it ends at once.
+        // With `set -m` each of these shells has a group of its own, as with Claude Code.
+        let left = |env: &str, name: &str| format!("{env} bash -c '(for i in {{1..1200}}; do echo >> $0 || exit; sleep 0.05; done) &' {name};");
+        let start = |script: String| {
+            let mut cmd = Command::new("bash");
+            cmd.args(["-c", &format!("set -m; {script}")]);
+            Session::spawn(cmd, &home.0, never(), Stdio::null()).unwrap()
+        };
+        // Those after the first two are not this session's: they show another ID, or this one in another place.
+        let mut one = start(
+            [
+                left("", "one"),
+                left("setsid nohup", "one-detached"),
+                left("AGORA_SESSION_ID=0123456789abcdef0123456789abcdef", "nested"),
+                left("env -u AGORA_SESSION_ID", "none"),
+                left("AGORA_SESSION_ID=${AGORA_SESSION_ID}0", "longer"),
+                left("AGORA_SESSION_ID=${AGORA_SESSION_ID%?}", "shorter"),
+                left("env -u AGORA_SESSION_ID MY_AGORA_SESSION_ID=$AGORA_SESSION_ID", "my"),
+                left("env -u AGORA_SESSION_ID NOTE=\"it was AGORA_SESSION_ID=$AGORA_SESSION_ID\"", "note"),
+                "cat".into(),
+            ]
+            .concat(),
+        );
+        // This agent has ended itself by the time its session is dropped.
+        let two = start(left("", "two"));
+        let others = ["two", "nested", "none", "longer", "shorter", "my", "note"];
+        let all = [&["one", "one-detached"], &others[..]].concat();
+        for _ in 0..200 {
+            if all.iter().all(|file| !home.read(file).is_empty()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(growing(&home, &all, half_a_second), all);
+        one.kill();
+        assert_eq!(growing(&home, &all, half_a_second), others);
+        drop(two);
+        assert_eq!(growing(&home, &all, half_a_second), others[1..]);
     }
 
     #[test]

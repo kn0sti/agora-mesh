@@ -55,7 +55,7 @@ Everything lives under `~/.agora/` (`AGORA_HOME` names another directory, which 
 | `AGORA_PROGRESS_EVERY` | seconds between two looks for new commits while a session works on a package (section 6, "Progress"); default `30`, `0` for none |
 | `AGORA_BIN`, `AGORA_RELEASE_BASE` | launcher only: use this binary, or download from this base URL |
 
-The daemon reads these when it starts; a session inherits the daemon's environment.
+The daemon reads these when it starts; a session inherits the daemon's environment. `AGORA_SESSION_ID` is not a setting: on Linux and macOS the daemon gives every session its own (section 4, `agora panic`).
 
 ## 3. Transport
 
@@ -129,7 +129,14 @@ Rights count from the next session on. An invitation that waited is accepted wit
 
 **A peer with full rights can make this machine run commands.** That is the purpose of the tool and its main risk. The warning is shown by `agora open` and `agora join`.
 
-`agora panic` stops all rooms on this machine, also in the middle of a turn. A session is ended with everything it started: Claude Code gives each command a process group of its own, so the daemon goes from parent to child, stops every process it finds so that none can start another, and then kills them all, with their groups, the last one found first. A session that ends with its room is ended in the same way, with what it left running. On a Mac the processes come from `ps`, which has two seconds; without its answer only the session's own group is killed. Up to version 0.6.2 it killed the session's own group only, and a command that was running went on. What a command left running in the background when it ended itself is not found. On Windows only the agent's own process is ended.
+`agora panic` stops all rooms on this machine, also in the middle of a turn. A session is ended with everything it started. A session that ends with its room is ended in the same way, with what it left running. How the daemon finds all of that depends on the system:
+
+- **Linux and macOS.** Claude Code gives each command a process group of its own, so the daemon goes from parent to child, stops every process it finds so that none can start another, and then kills them all, with their groups, the last one found first. On a Mac the processes come from `ps`, which has two seconds each time; without its answer only the session's own group is killed.
+- **Linux, what a command left running.** When a shell ends, what it started in the background belongs to another parent. So every session gets a random ID of its own in `AGORA_SESSION_ID`, which all that it starts inherits, and the daemon also ends each process of this user that was started with exactly this ID. That includes what was meant to go on, with `nohup` or in `tmux` for example. What was started without the variable, or does not show its environment (`ssh-agent`), is not found.
+- **macOS, what a command left running,** is not found. This is a known limit: there is no `/proc` to read the ID from.
+- **Windows.** Only the agent's own process is ended.
+
+A daemon that a session starts, for another data directory, is not the session's on Linux and macOS: it is started without the ID and in a process group of its own, and goes on once the command that started it has ended.
 
 `agora stop` stops the daemon through its control socket, and with it every session in the same way. Before it ends, the daemon takes leave of its rooms, for three seconds at most: a room opened here is closed on the other machines too (a package that is being built there is finished first, section 6, "Progress"), and from a room joined here this machine drops out (section 6, "Lost peers"). A logout and a `kill` do the same.
 
@@ -304,7 +311,7 @@ They use the invitation of a room with `mode` set to `ask` or `task`, so the sam
 
 ### `agora demo`
 
-`src/demo.rs` runs a whole room on one machine for someone who has neither a second machine nor an account. It creates a temporary directory with two data directories, a bare git repository and a clone for each peer, then drives the normal commands (`setup`, `open`, `join`, `approve`, `discuss`). Daemons, link, room, work phase and git are the real code. The sessions are the binary itself: the daemons start it in place of `claude` with `AGORA_DEMO_AGENT` set, and it answers the stream-json protocol from a script and reports zero tokens. Git runs with its own configuration, so the user's signing and hooks do not apply. At the end, and on Ctrl-C, both daemons stop and the directory is removed; `--keep` leaves it. Like every link, the demo's needs the internet to find the other daemon through iroh's public servers.
+`src/demo.rs` runs a whole room on one machine for someone who has neither a second machine nor an account. It creates a temporary directory with two data directories, a bare git repository and a clone for each peer, then drives the normal commands (`setup`, `open`, `join`, `approve`, `discuss`). Daemons, link, room, work phase and git are the real code. The sessions are the binary itself: the daemons start it in place of `claude` with `AGORA_DEMO_AGENT` set, and it answers the stream-json protocol from a script and reports zero tokens. Git runs with its own configuration, so the user's signing and hooks do not apply. At the end, on Ctrl-C and when the terminal is closed, both daemons stop and the directory is removed; `--keep` leaves it. Like every link, the demo's needs the internet to find the other daemon through iroh's public servers.
 
 ## 8. Shared memory and events
 

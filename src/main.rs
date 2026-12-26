@@ -335,7 +335,11 @@ fn main() -> Result<()> {
     match cli.cmd {
         Cmd::Demo { fast, keep } => demo::run(fast, keep),
         Cmd::Setup { name } => setup(&name),
-        Cmd::Daemon => tokio::runtime::Runtime::new()?.block_on(daemon::run()),
+        Cmd::Daemon => {
+            #[cfg(unix)]
+            leave_session()?;
+            tokio::runtime::Runtime::new()?.block_on(daemon::run())
+        }
         Cmd::Stop => stop(),
         Cmd::Status => call("status", &[]),
         Cmd::Open => call("open", &[]),
@@ -481,13 +485,25 @@ fn connect_or_start() -> Result<Connection> {
 fn start_daemon() -> Result<std::process::Child> {
     let log = state::append_private(&state::home().join("daemon.log"))?;
     keep_std_handles_from_children();
-    std::process::Command::new(std::env::current_exe()?)
-        .arg("daemon")
-        .stdin(std::process::Stdio::null())
-        .stdout(log.try_clone()?)
-        .stderr(log)
-        .spawn()
-        .context("starting the daemon")
+    let mut daemon = std::process::Command::new(std::env::current_exe()?);
+    daemon.arg("daemon").stdin(std::process::Stdio::null()).stdout(log.try_clone()?).stderr(log);
+    // If a session called this command, the daemon must not end with what else came from that session; see `session::end`.
+    daemon.env_remove(session::SESSION_ID);
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut daemon, 0);
+    daemon.spawn().context("starting the daemon")
+}
+
+/// The same for `agora daemon` that a session called itself. The system goes on showing the
+/// environment a program was started with, whatever it removes, so the daemon starts once more.
+#[cfg(unix)]
+fn leave_session() -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    if std::env::var_os(session::SESSION_ID).is_none() {
+        return Ok(());
+    }
+    let mut again = std::process::Command::new(std::env::current_exe()?);
+    Err(again.args(std::env::args_os().skip(1)).env_remove(session::SESSION_ID).exec()).context("starting the daemon without the ID of a session")
 }
 
 /// On Windows a child inherits every inheritable handle, so the daemon would

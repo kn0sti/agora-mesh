@@ -665,8 +665,8 @@ async fn leave_rooms(shared: &Shared) {
     tokio::time::sleep(Duration::from_millis(if told { 500 } else { 150 })).await;
 }
 
-/// Returns when the system asks the daemon to end: at a logout, or with `kill`.
-async fn told_to_end() {
+/// Returns when the system asks this process to end: at a logout, or with `kill`.
+pub async fn told_to_end() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};

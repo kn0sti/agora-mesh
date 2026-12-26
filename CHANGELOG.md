@@ -2,6 +2,13 @@
 
 Notes for versions before 0.6.2 are on the [releases page](https://github.com/kn0sti/agora-mesh/releases).
 
+## 0.8.0 (not released)
+
+### Fixed
+
+- **What a command of a session left running ends with the session, on Linux.** A command in the background whose shell had ended was not found by `agora panic`, `agora stop` and the end of a room, and could still commit and push. Now every session has an ID of its own (`AGORA_SESSION_ID`), and all that was started with it is ended. That includes what was meant to go on, with `nohup` or in `tmux` for example: start such things yourself. On a Mac this is still not found.
+- A daemon that a command starts no longer ends when that command is stopped with Ctrl-C.
+
 ## 0.7.0
 
 What happens to the work is easier to follow, a machine that stops really stops and says so, and what git could not find out is no longer told as if it were not there. 0.6.1, 0.6.2 and 0.7.0 work together, so you can update one machine after the other. After the update run `agora stop` once: the old daemon goes on until then.

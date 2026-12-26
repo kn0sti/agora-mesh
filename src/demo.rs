@@ -235,11 +235,17 @@ impl Drop for Cleanup<'_> {
     }
 }
 
-/// Stops the demo's daemons on Ctrl-C, so that none is left running.
+/// Stops the demo's daemons on Ctrl-C or when the terminal is closed, so that none is left running.
 fn on_interrupt(homes: Vec<PathBuf>, exe: PathBuf) {
     std::thread::spawn(move || {
         let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
-        if rt.block_on(tokio::signal::ctrl_c()).is_ok() {
+        let interrupted = async {
+            tokio::select! {
+                pressed = tokio::signal::ctrl_c() => pressed.is_ok(),
+                _ = crate::daemon::told_to_end() => true,
+            }
+        };
+        if rt.block_on(interrupted) {
             for home in homes {
                 let _ = Command::new(&exe).arg("stop").env("AGORA_HOME", home).stdout(Stdio::null()).stderr(Stdio::null()).status();
             }

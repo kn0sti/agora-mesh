@@ -14,6 +14,9 @@
 #   FAKE_BLOCKED=1   reports a package as blocked
 #   FAKE_COMMAND=1   runs a command for 20 seconds before it reports on a package, in a process group of
 #                    its own like every command of Claude Code; it writes to $AGORA_HOME/command.log
+#   FAKE_COMMAND=2   the same command is left running by a shell that has ended, while another command, for
+#                    20 seconds, has started the daemon of $AGORA_HOME.called; that of $AGORA_HOME.daemon
+#                    was started with `agora daemon`
 #   FAKE_CRITIC=1    picks a hole whenever it is asked to be a proposal's critic
 #   FAKE_NOREPORT=1  answers a package with a tool call written as text, and reports when asked again
 #                    (after one more commit with FAKE_COMMIT=3)
@@ -68,6 +71,12 @@ while IFS= read -r line; do
       if [ "${FAKE_COMMAND:-0}" = 1 ]; then
         set -m
         bash -c 'bash -c "for _ in \$(seq 100); do echo works; sleep 0.2; done" & wait' >> "$AGORA_HOME/command.log" &
+        wait; set +m
+      elif [ "${FAKE_COMMAND:-0}" = 2 ]; then
+        set -m
+        bash -c '(for _ in $(seq 100); do echo works; sleep 0.2; done) &' >> "$AGORA_HOME/command.log"
+        AGORA_HOME="$AGORA_HOME.daemon" bash -c 'agora daemon &' > /dev/null 2>&1
+        AGORA_HOME="$AGORA_HOME.called" bash -c 'agora status; sleep 20' > /dev/null 2>&1 &
         wait; set +m
       fi
       step() { git add -A; git -c user.name=fake -c user.email=fake@example.org commit -q --allow-empty -m "$1" 2>/dev/null; }

@@ -34,17 +34,19 @@ check "the surrounding repository is untouched" '[ -z "$(git -C "$T/outer" for-e
 check "the temporary folder is gone" '[ -z "$(ls -A "$T/tmp")" ]'
 check "no daemon is left running" '[ "$(daemons)" = 0 ]'
 
-# Ctrl-C in the middle of a room.
-run demo > "$T/out2" 2>&1 & pid=$!
-wait_for 60 'grep -q "KNOWN_MISSING" "$T/out2"'
-home="$(ls -d "$T"/tmp/agora-demo-* 2>/dev/null | head -1)"
-check "a second demo is running, with two daemons" '[ -n "$home" ] && [ "$(daemons)" = 2 ]'
-pkill -INT -P "$pid" 2>/dev/null; kill -INT "$pid" 2>/dev/null
-wait_for 20 '! kill -0 "$pid" 2>/dev/null'
-check "Ctrl-C ends the demo" '! kill -0 "$pid" 2>/dev/null'
-check "and removes its folder" 'wait_for 10 "[ -z \"\$(ls -A \"$T/tmp\")\" ]"'
-check "and leaves no daemon running" 'wait_for 10 "[ \"\$(daemons)\" = 0 ]"'
-kill -9 "$pid" 2>/dev/null
+# In the middle of a room: Ctrl-C, then a terminal that is closed.
+for signal in INT HUP; do
+  run demo > "$T/out2" 2>&1 & pid=$!
+  wait_for 60 'grep -q "KNOWN_MISSING" "$T/out2"'
+  home="$(ls -d "$T"/tmp/agora-demo-* 2>/dev/null | head -1)"
+  check "another demo is running, with two daemons" '[ -n "$home" ] && [ "$(daemons)" = 2 ]'
+  pkill "-$signal" -P "$pid" 2>/dev/null; kill "-$signal" "$pid" 2>/dev/null
+  wait_for 20 '! kill -0 "$pid" 2>/dev/null'
+  check "SIG$signal ends the demo" '! kill -0 "$pid" 2>/dev/null'
+  check "and removes its folder" 'wait_for 10 "[ -z \"\$(ls -A \"$T/tmp\")\" ]"'
+  check "and leaves no daemon running" 'wait_for 10 "[ \"\$(daemons)\" = 0 ]"'
+  kill -9 "$pid" 2>/dev/null
+done
 
 if [ "$fail" != 0 ]; then echo "--- out"; tail -30 "$T/out"; echo "--- out2"; tail -15 "$T/out2"; fi
 exit $fail
