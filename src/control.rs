@@ -24,6 +24,8 @@ const PROOF_TIMEOUT: Duration = Duration::from_secs(30);
 /// The same if the daemon's process is not there.
 const GONE_TIMEOUT: Duration = Duration::from_secs(3);
 
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// What the `agora` command reads to find the running daemon.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DaemonInfo {
@@ -33,6 +35,9 @@ pub struct DaemonInfo {
     /// The daemon proves that it knows the token. One before 0.6.2 does not.
     #[serde(default)]
     pub proves: bool,
+    /// The daemon's version; empty before 0.6.2.
+    #[serde(default)]
+    pub version: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -78,7 +83,17 @@ fn nonce() -> String {
     data_encoding::HEXLOWER.encode(&rand::random::<[u8; 16]>())
 }
 
+/// A version as numbers that can be compared.
+fn numbers(version: &str) -> Vec<u32> {
+    version.split(['.', '-', '+']).map_while(|n| n.parse().ok()).collect()
+}
+
 impl DaemonInfo {
+    /// An earlier version than this command, whose rules are the ones that hold as long as it runs.
+    pub fn outdated(&self) -> bool {
+        numbers(&self.version) < numbers(VERSION)
+    }
+
     pub fn path() -> std::path::PathBuf {
         home().join("daemon.json")
     }
@@ -182,7 +197,16 @@ mod tests {
     const TOKEN: &str = "00112233445566778899aabbccddeeff";
 
     fn info(port: u16) -> DaemonInfo {
-        DaemonInfo { port, token: TOKEN.into(), pid: std::process::id(), proves: true }
+        DaemonInfo { port, token: TOKEN.into(), pid: std::process::id(), proves: true, version: VERSION.into() }
+    }
+
+    #[test]
+    fn a_daemon_of_an_earlier_version_is_noticed() {
+        let outdated = |version: &str| DaemonInfo { version: version.into(), ..info(1) }.outdated();
+        assert!(outdated("") && outdated("0.6.1") && outdated("0.5.10"));
+        assert!(!outdated(VERSION) && !outdated("99.0.0"));
+        let old: DaemonInfo = serde_json::from_str("{\"port\":1,\"token\":\"x\",\"pid\":2}").unwrap();
+        assert!(old.outdated() && !old.proves);
     }
 
     /// Answers one connection with `answer` and returns all it was sent.

@@ -542,7 +542,7 @@ pub async fn run() -> Result<()> {
 
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let token = data_encoding::HEXLOWER.encode(&rand::random::<[u8; 16]>());
-    let info = DaemonInfo { port: listener.local_addr()?.port(), token: token.clone(), pid: std::process::id(), proves: true };
+    let info = DaemonInfo { port: listener.local_addr()?.port(), token: token.clone(), pid: std::process::id(), proves: true, version: control::VERSION.into() };
     write_private(&DaemonInfo::path(), &serde_json::to_string(&info)?)?;
 
     let shared = Arc::new(Shared::new(endpoint.clone(), state, secret));
@@ -574,15 +574,39 @@ async fn told_to_end() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
-        if let (Ok(mut term), Ok(mut hangup)) = (signal(SignalKind::terminate()), signal(SignalKind::hangup())) {
+        // To listen for a hangup would undo what `nohup` set.
+        let hangup = if hangup_is_ignored() { None } else { signal(SignalKind::hangup()).ok() };
+        let terminal_closed = async {
+            match hangup {
+                Some(mut hangup) => _ = hangup.recv().await,
+                None => std::future::pending().await,
+            }
+        };
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
             tokio::select! {
                 _ = term.recv() => {}
-                _ = hangup.recv() => {}
+                _ = terminal_closed => {}
             }
             return;
         }
     }
     std::future::pending().await
+}
+
+/// Whether the daemon was started to go on when its terminal is closed, as `nohup` does it.
+#[cfg(unix)]
+fn hangup_is_ignored() -> bool {
+    unsafe extern "C" {
+        fn signal(number: i32, action: usize) -> usize;
+    }
+    const SIGHUP: i32 = 1;
+    const SIG_IGN: usize = 1;
+    // The only way to ask without a further dependency: set it, and get what was set before.
+    let before = unsafe { signal(SIGHUP, SIG_IGN) };
+    if before != SIG_IGN {
+        unsafe { signal(SIGHUP, before) };
+    }
+    before == SIG_IGN
 }
 
 /// Answers the `agora` command. The port can be reached by every user of this

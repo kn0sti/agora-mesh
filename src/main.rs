@@ -91,7 +91,7 @@ enum Cmd {
         /// full, read or talk: what this peer's sessions may do here. Unchanged if not given
         #[arg(long, default_value = "")]
         rights: String,
-        /// ask or auto: with ask, a work package from a room this peer opened waits for `agora go` here
+        /// ask or auto: with ask, a task of this peer, and a package from a room it opened, waits for `agora go` here, and everything else it asks for only reads
         #[arg(long, default_value = "")]
         work: String,
     },
@@ -169,6 +169,9 @@ enum Cmd {
         /// What to diff against; default: the remote's default branch
         #[arg(long, default_value = "")]
         base: String,
+        /// Git repository the peer looks things up in; default: the one you are in. "none" for no project: it sees the diff only
+        #[arg(long, default_value = "")]
+        project: String,
     },
     /// Run a shell command for every event, for example to message your phone; "off" stops it
     Notify { command: String },
@@ -191,14 +194,14 @@ enum Cmd {
     },
     /// Remove an entry from the shared memory on all peers
     Forget { id: String },
-    /// Terms that must never go into the shared memory from this machine
+    /// Terms that must never leave this machine: not into the shared memory, and not to a peer
     Block {
         #[command(subcommand)]
         action: BlockCmd,
     },
     /// Mirror the shared memory into an Obsidian vault folder, or "off"
     Obsidian { path: String },
-    /// Print what happened: join requests, invitations, paused and closed rooms, important memory entries
+    /// Print what happened: join requests, changes to the members, invitations, work that waits for you, paused and closed rooms, important memory entries
     Events {
         /// Keep running and print new events as they happen
         #[arg(long)]
@@ -238,9 +241,9 @@ enum Cmd {
         #[arg(long, default_value = "0")]
         turns: String,
     },
-    /// Let the work start: the split a room you opened agreed on, or the package that waits on this machine
+    /// Let the work start: the split a room you opened agreed on, or the package or task that waits on this machine
     Go { room: String },
-    /// End a room that waits for you without the work, or refuse the package that waits on this machine
+    /// End a room that waits for you without the work, or refuse the package or task that waits on this machine
     Cancel { room: String },
     /// Follow a room's log
     Watch { room: String },
@@ -362,7 +365,7 @@ fn main() -> Result<()> {
         Cmd::Ask { question, with, model, project } => call("ask", &[("question", question), ("with", with), ("model", model), ("project", project), ("cwd", cwd())]),
         Cmd::Delegate { task, with, model, project } => call("delegate", &[("question", task), ("with", with), ("model", model), ("project", project), ("cwd", cwd())]),
         Cmd::Peers => call("peers", &[]),
-        Cmd::Review { with, base } => review(with, base),
+        Cmd::Review { with, base, project } => review(with, base, project),
         Cmd::Notify { command } => call("notify", &[("command", command)]),
         Cmd::Remember { text, title, importance, network } => call("remember", &[("text", text), ("title", title), ("importance", importance), ("network", network)]),
         Cmd::Memory { action } => match action.unwrap_or(MemoryCmd::List) {
@@ -501,7 +504,18 @@ fn keep_std_handles_from_children() {
 fn keep_std_handles_from_children() {}
 
 fn call(cmd: &str, args: &[(&str, String)]) -> Result<()> {
-    let resp = connect_or_start()?.request(cmd, args.iter().map(|(k, v)| (k.to_string(), v.clone())).collect())?;
+    let daemon = connect_or_start()?;
+    if let Some(info) = DaemonInfo::read().filter(DaemonInfo::outdated) {
+        eprintln!(
+            "The running daemon is older than this command ({}), and its rules hold until it ends: `agora stop` ends it, the next command starts the new one.",
+            control::VERSION
+        );
+        // One before 0.6.2 approves whatever the words are.
+        if !info.proves && cmd == "approve" && args.iter().any(|(k, v)| *k == "words" && !v.trim().is_empty()) {
+            bail!("not approved: this daemon does not check the words. Run `agora stop`, then this command again");
+        }
+    }
+    let resp = daemon.request(cmd, args.iter().map(|(k, v)| (k.to_string(), v.clone())).collect())?;
     // Much of what the daemon answers was written on another machine.
     let text = text::clean(&resp.text);
     if resp.ok {
@@ -514,7 +528,7 @@ fn call(cmd: &str, args: &[(&str, String)]) -> Result<()> {
 
 /// Sends the difference between the working tree and a base branch to a peer
 /// and prints its findings.
-fn review(with: String, base: String) -> Result<()> {
+fn review(with: String, base: String, project: String) -> Result<()> {
     let git = |args: &[&str]| -> Option<String> {
         let out = std::process::Command::new("git").args(args).output().ok()?;
         out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
@@ -538,12 +552,16 @@ fn review(with: String, base: String) -> Result<()> {
         diff.truncate(cut);
         note = format!("\nThe diff was cut off after {MAX} bytes; say that your review covers only the part you saw.");
     }
+    let context = if project == "none" {
+        "You have no clone of the project; judge what the diff shows, and say what you would have to look up."
+    } else {
+        "You have your own clone of the project for context, but the change is not applied there; judge what the diff shows."
+    };
     let question = format!(
-        "Review this change (diff against {base}). You have your own clone of the project for context, but the change is not applied there; \
-judge what the diff shows. Report findings ordered by severity, one per line as `file:line - problem - suggestion`. \
+        "Review this change (diff against {base}). {context} Report findings ordered by severity, one per line as `file:line - problem - suggestion`. \
 Report only what you are confident is wrong or risky, and say plainly if you find nothing.{note}\n\n```diff\n{diff}\n```"
     );
-    call("ask", &[("question", question), ("with", with), ("project", String::new()), ("cwd", cwd())])
+    call("ask", &[("question", question), ("with", with), ("project", project), ("cwd", cwd())])
 }
 
 /// Prints events.log: the last 20 lines, or with `follow` every new line as it
