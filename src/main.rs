@@ -637,29 +637,32 @@ fn stats() -> Result<()> {
         return Ok(());
     }
     rows.sort_by_key(|v| v["closed_at"].as_u64().unwrap_or(0));
-    say!("{:<9} {:<8} {:>4} {:>5} {:>9} {:>8} {:>10} {:>5}  {}", "room", "role", "msgs", "turns", "in/turn", "out", "all peers", "secs", "closed because");
-    let (mut sum_in, mut sum_out) = (0u64, 0u64);
+    say!("{:<9} {:<8} {:>4} {:>5} {:>9} {:>8} {:>8} {:>10} {:>5}  {}", "room", "role", "msgs", "turns", "in/turn", "cached", "out", "all peers", "secs", "closed because");
+    let (mut sum_in, mut sum_out) = (session::Used::default(), 0u64);
     for v in &rows {
         let n = |k: &str| v[k].as_u64().unwrap_or(0);
-        let per_turn = if n("turns") > 0 { n("tokens_in") / n("turns") } else { 0 };
+        let per_turn = |tokens: u64| tokens.checked_div(n("turns")).unwrap_or(0);
+        // Rooms from before 0.8.0 do not have it, and not every harness reports it.
+        let read = session::Used::new(n("tokens_in"), v["tokens_cached"].as_u64());
         let all = v["all_peers_tokens"].as_u64().map(|x| x.to_string()).unwrap_or_else(|| "-".into());
         say!(
-            "{:<9} {:<8} {:>4} {:>5} {:>9} {:>8} {:>10} {:>5}  {}",
+            "{:<9} {:<8} {:>4} {:>5} {:>9} {:>8} {:>8} {:>10} {:>5}  {}",
             v["room"].as_str().unwrap_or("?"),
             v["role"].as_str().unwrap_or("?"),
             n("messages"),
             n("turns"),
-            per_turn,
+            per_turn(read.tokens),
+            read.cached().map_or("-".into(), |c| per_turn(c).to_string()),
             n("tokens_out"),
             all,
             n("duration_s"),
             text::one_line(v["reason"].as_str().unwrap_or("?"), 80)
         );
-        sum_in += n("tokens_in");
+        sum_in = sum_in + read;
         sum_out += n("tokens_out");
     }
-    say!("\nThis machine's sessions in {} room(s): {sum_in} input tokens, {sum_out} output tokens.", rows.len());
-    say!("\"in/turn\" is the context a session reads on every turn; \"all peers\" is known only for rooms opened here.");
+    say!("\nThis machine's sessions in {} room(s): {} input tokens{}, {sum_out} output tokens.", rows.len(), sum_in.tokens, sum_in.cache_note());
+    say!("\"in/turn\" is the context a session reads on every turn, \"cached\" the part of it that came from the cache; \"all peers\" is known only for rooms opened here.");
     Ok(())
 }
 

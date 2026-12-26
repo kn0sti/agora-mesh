@@ -161,7 +161,7 @@ Every participating machine keeps the room's log under `rooms/<id>/log.md`.
    - when only one peer has turns left: turn budget used up;
    - when all sessions together have used more tokens than the token budget (default 5,000,000, `--tokens`; input tokens count in full, cache reads included);
    - when fewer than two peers remain.
-5. **Result.** The opener's session writes the result for the human: the agreed result after a consensus, otherwise an overview of what is agreed, disputed, and left to the human. `agora discuss` prints it, and below it a line with what the room cost; after a consensus without a split that line says `no work phase`, because nothing was built. Every machine keeps the result as `result.md`. A room that ends on a machine without one, because this machine left it, gets a line there that says why; the rooms of a daemon that was killed get it when the next one starts. `agora watch` ends with that file, and `agora wait` prints it.
+5. **Result.** The opener's session writes the result for the human: the agreed result after a consensus, otherwise an overview of what is agreed, disputed, and left to the human. `agora discuss` prints it, and below it a line with what the room cost: the tokens of this machine's session and of all peers, and how many of them were read from the cache. A peer whose version or harness does not report that is counted without it, and the line then says `at least`. After a consensus without a split that line says `no work phase`, because nothing was built. Every machine keeps the result as `result.md`. A room that ends on a machine without one, because this machine left it, gets a line there that says why; the rooms of a daemon that was killed get it when the next one starts. `agora watch` ends with that file, and `agora wait` prints it.
 
 A contribution starts with its kind on the first line. A session may send `PROPOSAL`, `CRITIQUE`, `QUESTION`, `ANSWER`, `SPLIT_WORK`, `PASS`, `CONSENSUS` or `NEED_HUMAN`. Some models begin with a sentence of their own: then the first later line counts that holds a kind in capital letters and nothing else. Anything else counts as a proposal.
 
@@ -254,6 +254,7 @@ A value `env:NAME`, `file:PATH` or `cmd:COMMAND` in `env` is looked up when a se
 | | Claude Code on Anthropic | Claude Code on another service | Agent over the protocol |
 |---|---|---|---|
 | Tokens per turn | yes | yes, as the service counts them | the `usage` of the turn's end if the agent sends one (OpenCode and Codex do), else the context size it reports (Qwen Code), else an estimate from text length; `stats.json` says `tokens_estimated` for the last two |
+| How many of them were read from the cache | yes | yes, if the service says so | yes, if they are in the `usage` (`cachedReadTokens`) |
 | How full the usage limit is | yes | no | no |
 | "Limit reached" | status 429 or the usual wording | the same | the usual wording in the agent's error |
 
@@ -378,7 +379,7 @@ Messages are authenticated by the QUIC connection: a link belongs to exactly one
 | `BUSY` | `rooms`, `harness` | how many rooms the sender is working on, and which harness profile its sessions run on |
 | `ROOM_INVITE` | `room_id`, `topic`, `turn_budget`, `token_budget`, `project`, `participants`, `mode`, `catch_up`, `seq`, `lean` | invite into a room, or ask a question, or hand over a task |
 | `ROOM_JOIN`, `ROOM_DECLINE` | `room_id`, `reason` | answer; a decline during a room means the peer leaves |
-| `SAY` | `room_id`, `kind`, `text`, `tokens`, `extra_turns`, `package`, `n` | joiner to opener: a contribution, a human's message, or a report on a package |
+| `SAY` | `room_id`, `kind`, `text`, `tokens`, `cached`, `extra_turns`, `package`, `n` | joiner to opener: a contribution, a human's message, or a report on a package; `cached` is how many of the `tokens` were read from the cache, and empty if the sender does not know. The opener takes at most `tokens` for it |
 | `DISCUSS_MSG` | `room_id`, `seq`, `from`, `from_name`, `kind`, `text`, `turns_left`, `next` | opener to joiners: a numbered message and who speaks next |
 | `WORK` | `room_id`, `package`, `title`, `branch`, `taken_from`, `minutes`, `note` | work on this package now, for at most this long; after a handover with what the first owner's machine reported |
 | `RESEND` | `room_id`, `from_seq` | send the room's messages again from this number |
@@ -410,7 +411,7 @@ Verified: `claude plugin validate` passes; the launchers against a local stand-i
 
 ## 11. Measuring
 
-`agora stats` lists the rooms this machine took part in: messages, turns, input tokens per turn, output tokens, seconds, and for rooms opened here the total over all peers. `timeline.tsv` records when each message of a room was published. `agora bench` measures the fixed context of one turn on the local machine, with real sessions on the smallest model:
+`agora stats` lists the rooms this machine took part in: messages, turns, input tokens per turn and how many of these came from the cache (`-` if that is not known, as for rooms before 0.8.0), output tokens, seconds, and for rooms opened here the total over all peers. `timeline.tsv` records when each message of a room was published. `agora bench` measures the fixed context of one turn on the local machine, with real sessions on the smallest model:
 
 | Session | Input tokens of a turn that says one word |
 |---|---|

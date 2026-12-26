@@ -24,7 +24,8 @@ restart() {
 
 a setup --name Mac >/dev/null; b setup --name Heimserver >/dev/null; c setup --name Laptop >/dev/null
 TICKET="$(a open | grep -o 'agora1[a-z0-9]*')"
-b join "$TICKET" >/dev/null
+# Until the first restart this machine's sessions report what they read from the cache, and the others do not.
+FAKE_CACHED=80 AGORA_HOME="$T/b" "$BIN" join "$TICKET" >/dev/null
 wait_for 30 'a status | grep -q "join request"'; a approve Heimserver >/dev/null
 c join "$TICKET" >/dev/null
 wait_for 30 'a status | grep -q "join request"'; a approve Laptop >/dev/null
@@ -43,9 +44,17 @@ check "the asked machine keeps the question in its statistics" 'b stats | grep -
 
 # agora delegate and agora peers
 (cd "$T" && a delegate "Tidy the notes" --with Heimserver --project none > "$T/delegate" 2>&1)
+check "the report on a task says how many of its tokens came from the cache" 'grep -q "using 110 tokens, 80 of them read from the cache; none were" "$T/delegate"'
+wait_for 5 'b stats | grep -q "in 2 room(s)"'
+OLD="$(grep -l "Tidy the notes" "$T"/b/rooms/*/stats.json)"
+check "the statistics count them apart" 'b stats | grep -Eq " answered +1 +1 +100 +80 +10 +- " && b stats | grep -q "in 2 room(s): 200 input tokens, 160 of them read from the cache, 20 output tokens"'
+sed -i.bak 's/"tokens_cached":80,//' "$OLD"
+check "a room from before 0.8.0 stays in them" '! grep -q cached "$OLD" && b stats | grep -Eq " answered +1 +1 +100 +- +10 +- " && b stats | grep -q "in 2 room(s): 200 input tokens, at least 80 of them read from the cache, 20 output tokens"'
 check "delegate lets the peer do the task and returns its report" 'grep -q "^DONE" "$T/delegate" && grep -q "Did the task" "$T/delegate" && grep -q "reported back after" "$T/delegate"'
 check "peers lists everyone with reachability and usage limit" 'a peers | grep -Eq "^Heimserver +online \((direct|relay).* idle +42 % of its limit used" && a peers | grep -q "^Mac .*this machine"'
 check "a peer without a session yet shows an unknown limit" 'a peers | grep -q "^Laptop .*limit unknown"'
+a ask "What is the deadline?" --with Laptop > "$T/ask-laptop" 2>&1
+check "ask says so too, and nothing of a cache that the peer does not report" 'grep -q "using 110 tokens, 80 of them read from the cache; none were" "$T/ask" && grep -q "using 110 tokens; none were" "$T/ask-laptop"'
 
 # A model named for a room or a question reaches the session on the other machine
 rm -f "$T/b/fake-args.log"
@@ -164,7 +173,8 @@ check "the joiner lets go of the room once the opener is back without it" 'wait_
 if [ "$fail" = 0 ]; then
   echo "ALL PASSED"
 else
-  for f in ask delegate review peers-during late lean three stopped lost lost2; do echo "--- $f"; cat "$T/$f" 2>/dev/null; done
+  b stats
+  for f in ask ask-laptop delegate review peers-during late lean three stopped lost lost2; do echo "--- $f"; cat "$T/$f" 2>/dev/null; done
   echo "--- args a"; cat "$T/a/fake-args.log" 2>/dev/null
   echo "--- daemon log a"; tail -15 "$T/a/daemon.log"
   echo "--- daemon log b"; tail -15 "$T/b/daemon.log"

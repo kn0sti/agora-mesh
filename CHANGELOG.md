@@ -4,6 +4,10 @@ Notes for versions before 0.6.2 are on the [releases page](https://github.com/kn
 
 ## 0.8.0 (not released)
 
+### Added
+
+- **How many tokens were read from the cache:** `agora ask`, `agora delegate`, `agora review`, the last line of a room and `agora stats` say so, for example `63004 tokens, 52000 of them read from the cache`. Nothing is said of a peer that does not report it, because it runs 0.7.0 or earlier or its harness does not say; a sum with such a peer in it says `at least`. Budgets count all tokens, as before.
+
 ### Changed
 
 - **`agora panic` on the machine that opened a room also ends the sessions of the other machines in it.** Before, a session that was building a package there finished it first, for up to an hour and for a room that nobody follows any more. Now it ends at once, with its commands, and its machine writes into the log and the result of the room what git knows about the branch. Nothing in the clone is changed. Both machines need 0.8.0 for that. After `agora stop`, a logout or a lost link a package is still finished first.

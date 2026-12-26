@@ -113,6 +113,11 @@ check "the room's model is not asked of another service" '! tail -1 "$T/a/fake-a
 check "no key appears in anything the daemons wrote" '! grep -rq -e "$FAKE_SERVICE_KEY" -e "$ANTHROPIC_API_KEY" "$T/a" "$T/b"'
 check "an unknown profile fails before anyone is invited" '! a discuss "X" --with Heimserver --project none --harness nothing >/dev/null 2>&1'
 
+# An agent that reports what it read from the cache
+b harness add acp --name counting --command "env FAKE_ACP_USAGE=turn $AGENT" --local >/dev/null; b harness default counting >/dev/null
+a ask "When?" --with Heimserver --project none > "$T/ask" 2>&1
+check "an answer says what of its tokens an agent read from the cache" 'grep -q "using 1005 tokens, 300 of them read from the cache; none were used on this machine" "$T/ask"'
+
 # A task handed to a peer on another model service: that session may work
 b harness add deepseek --key env:FAKE_SERVICE_KEY >/dev/null; b harness default deepseek >/dev/null
 a delegate "Tidy the notes" --with Heimserver --project none > "$T/delegate" 2>&1

@@ -21,6 +21,7 @@
 #   FAKE_NOREPORT=1  answers a package with a tool call written as text, and reports when asked again
 #                    (after one more commit with FAKE_COMMIT=3)
 #   FAKE_NOREPORT=2  the same, and does not report when asked again either
+#   FAKE_CACHED=N    N of the 100 input tokens of every answer came from the cache; without it nothing is said of that
 #   FAKE_UTIL        utilization it reports with every turn (default 0.42)
 #   FAKE_DELAY       seconds to wait before every answer
 # The arguments of every start are appended to $AGORA_HOME/fake-args.log, and
@@ -39,7 +40,8 @@ memory=""
 answer() {
   [ -n "${FAKE_DELAY:-}" ] && sleep "$FAKE_DELAY"
   printf '{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":4102444800,"unifiedWindows":{"five_hour":{"utilization":%s,"resetsAt":4102444800,"status":"allowed"}}}}\n' "${FAKE_UTIL:-0.42}"
-  printf '{"type":"result","is_error":false,"result":"%s","usage":{"input_tokens":100,"output_tokens":10}}\n' "$1"
+  printf '{"type":"result","is_error":false,"result":"%s","usage":{"input_tokens":%s,%s"output_tokens":10}}\n' \
+    "$1" "$((100 - ${FAKE_CACHED:-0}))" "${FAKE_CACHED:+\"cache_read_input_tokens\":$FAKE_CACHED,}"
 }
 limit() {
   printf '{"type":"result","is_error":true,"api_error_status":429,"result":"You have hit your usage limit","usage":{"input_tokens":0,"output_tokens":0}}\n'

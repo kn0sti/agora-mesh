@@ -55,6 +55,49 @@ async fn stopped(cancel: &mut Stopped) -> Stop {
     }
 }
 
+/// Tokens that sessions used, and what is known of how many came from a cache.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Used {
+    pub tokens: u64,
+    cached: u64,
+    /// Tokens of sessions that do not say what of them came from a cache.
+    unsaid: u64,
+}
+
+impl Used {
+    /// A peer can send any number, so no more than all of them count as cached.
+    pub fn new(tokens: u64, cached: Option<u64>) -> Used {
+        Used { tokens, cached: cached.unwrap_or(0).min(tokens), unsaid: if cached.is_some() { 0 } else { tokens } }
+    }
+
+    pub fn cached(&self) -> Option<u64> {
+        (self.unsaid < self.tokens).then_some(self.cached)
+    }
+
+    /// What follows a number of tokens: nothing if no session says what came from a cache.
+    pub fn cache_note(&self) -> String {
+        match self.cached() {
+            Some(n) if self.unsaid == 0 => format!(", {n} of them read from the cache"),
+            Some(n) if n > 0 => format!(", at least {n} of them read from the cache"),
+            _ => String::new(),
+        }
+    }
+}
+
+impl std::ops::Add for Used {
+    type Output = Used;
+
+    fn add(self, other: Used) -> Used {
+        Used { tokens: self.tokens.saturating_add(other.tokens), cached: self.cached.saturating_add(other.cached), unsaid: self.unsaid.saturating_add(other.unsaid) }
+    }
+}
+
+impl std::fmt::Display for Used {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} tokens{}", self.tokens, self.cache_note())
+    }
+}
+
 /// The variable with the ID of a session, for what has no other tie to it any more; see `end`.
 pub const SESSION_ID: &str = "AGORA_SESSION_ID";
 
@@ -80,6 +123,8 @@ pub struct Session {
     pub turns: u32,
     pub tokens_in: u64,
     pub tokens_out: u64,
+    /// Both together.
+    pub used: Used,
     /// Input tokens of the most recent turn.
     pub last_in: u64,
     /// The harness did not report its tokens; the numbers come from text length.
@@ -426,6 +471,7 @@ impl Session {
             turns: 0,
             tokens_in: 0,
             tokens_out: 0,
+            used: Used::default(),
             last_in: 0,
             estimated: false,
             capacity: None,
@@ -532,6 +578,7 @@ impl Session {
             self.last_in = n("input_tokens") + n("cache_read_input_tokens") + n("cache_creation_input_tokens");
             self.tokens_in += self.last_in;
             self.tokens_out += n("output_tokens");
+            self.used = self.used + Used::new(self.last_in + n("output_tokens"), u["cache_read_input_tokens"].as_u64());
             self.turns += 1;
             let text = v["result"].as_str().unwrap_or("").to_string();
             if v["is_error"].as_bool().unwrap_or(false) {
@@ -548,17 +595,14 @@ impl Session {
         bail!("the session ended unexpectedly")
     }
 
-    pub fn tokens(&self) -> u64 {
-        self.tokens_in + self.tokens_out
-    }
-
     pub fn stats(&self) -> String {
         let per_turn = if self.turns > 0 { self.tokens_in / self.turns as u64 } else { 0 };
         format!(
-            "{} turns, {} input tokens ({} per turn), {} output tokens{}, {:.0} s model time",
+            "{} turns, {} input tokens ({} per turn){}, {} output tokens{}, {:.0} s model time",
             self.turns,
             self.tokens_in,
             per_turn,
+            self.used.cache_note(),
             self.tokens_out,
             if self.estimated { " (estimated: the harness does not report them)" } else { "" },
             self.busy.as_secs_f64()
@@ -588,6 +632,7 @@ struct Acp {
     /// What the agent reported last, and what that made for the turn.
     seen_in: u64,
     seen_out: u64,
+    seen_cached: u64,
     turn_in: u64,
     /// Whether the agent reports a running total of the session instead of
     /// the tokens of the turn. Found out on its second report.
@@ -611,6 +656,7 @@ impl Acp {
             context: 0,
             seen_in: 0,
             seen_out: 0,
+            seen_cached: 0,
             turn_in: 0,
             running_total: None,
             refused: false,
@@ -633,6 +679,12 @@ impl Acp {
         self.seen_out = reported_out;
         self.turn_in = turn.0;
         turn
+    }
+
+    /// The same for the tokens read from the cache, once `share` has found out how the agent counts.
+    fn share_cached(&mut self, reported: u64) -> u64 {
+        let before = std::mem::replace(&mut self.seen_cached, reported);
+        if self.running_total == Some(true) { reported.saturating_sub(before) } else { reported }
     }
 
     /// Answers the agent's question whether it may use a tool. The rights
@@ -869,18 +921,20 @@ If there is work to do, it starts when a message says so. Answer the last messag
         let acp = self.acp.as_mut().expect("an ACP session");
         let answer = if acp.tail.trim().is_empty() { acp.full.trim() } else { acp.tail.trim() }.to_string();
         let usage = &result["usage"];
-        let (tokens_in, tokens_out) = if usage.is_object() {
+        let (tokens_in, tokens_out, cached) = if usage.is_object() {
             let n = |k: &str| usage[k].as_u64().unwrap_or(0);
             // Input that came from the cache is reported apart from the rest.
-            acp.share(n("inputTokens") + n("cachedReadTokens") + n("cachedWriteTokens"), n("outputTokens"))
+            let (read, written) = acp.share(n("inputTokens") + n("cachedReadTokens") + n("cachedWriteTokens"), n("outputTokens"));
+            (read, written, usage["cachedReadTokens"].as_u64().map(|c| acp.share_cached(c)))
         } else {
             self.estimated = true;
             let read = if acp.context > 0 { acp.context } else { text.len() as u64 / 4 };
-            (read, answer.len() as u64 / 4)
+            (read, answer.len() as u64 / 4, None)
         };
         self.last_in = tokens_in;
         self.tokens_in += tokens_in;
         self.tokens_out += tokens_out;
+        self.used = self.used + Used::new(tokens_in + tokens_out, cached);
         self.turns += 1;
         Ok((answer, result["stopReason"].as_str().map(str::to_string)))
     }
@@ -1165,6 +1219,51 @@ mod tests {
         assert_eq!(a.share(31000, 80), (10600, 35));
         // Decided on the second report and kept: a total that later grows slowly stays a total.
         assert_eq!(a.share(31200, 90), (200, 10));
+    }
+
+    #[test]
+    fn what_came_from_the_cache_is_counted_like_the_other_tokens() {
+        for (reported, turns) in [([(11264, 0), (11301, 11000), (11950, 11200)], [0, 11000, 11200]), ([(10000, 0), (20400, 9900), (31000, 20000)], [0, 9900, 10100])] {
+            let mut a = acp("full");
+            let of_a_turn = reported.map(|(read, cached)| {
+                a.share(read, 5);
+                a.share_cached(cached)
+            });
+            assert_eq!(of_a_turn, turns);
+        }
+    }
+
+    #[test]
+    fn nothing_is_said_of_a_cache_nobody_reports() {
+        assert_eq!(Used::new(63004, Some(52000)).to_string(), "63004 tokens, 52000 of them read from the cache");
+        assert_eq!(Used::new(100, Some(0)).to_string(), "100 tokens, 0 of them read from the cache");
+        assert_eq!(Used::new(63004, None).to_string(), "63004 tokens");
+        // Whatever a peer sends, it is never more than all of them.
+        assert_eq!(Used::new(10, Some(u64::MAX)).to_string(), "10 tokens, 10 of them read from the cache");
+        let sum = |all: &[Used]| all.iter().fold(Used::default(), |a, b| a + *b);
+        assert_eq!(sum(&[Used::new(100, Some(80)), Used::new(50, Some(10))]).to_string(), "150 tokens, 90 of them read from the cache");
+        assert_eq!(sum(&[Used::new(100, Some(80)), Used::new(50, None)]).to_string(), "150 tokens, at least 80 of them read from the cache");
+        assert_eq!(sum(&[Used::new(100, Some(0)), Used::new(50, None)]).to_string(), "150 tokens");
+        let much = sum(&[Used::new(u64::MAX, Some(u64::MAX)), Used::new(u64::MAX, None), Used::new(5, Some(5))]);
+        assert_eq!((much.tokens, much.to_string()), (u64::MAX, format!("{} tokens", u64::MAX)));
+        // A session that has used nothing yet has nothing to say, and takes nothing away from what others say.
+        assert_eq!((Used::default().cached(), Used::new(0, Some(0)).cached()), (None, None));
+        assert_eq!(sum(&[Used::new(0, None), Used::new(9, Some(3))]).cached(), Some(3));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_session_counts_what_came_from_the_cache_apart() {
+        for (setting, cached, says) in [("FAKE_CACHED = \"80\"", Some(160), ", 160 of them read from the cache"), ("", None, "")] {
+            let home = crate::testing::Home::new().with_fake_sessions_that(setting);
+            let mut s = Session::start(None, &home.0, "Mac", "nobody", "talk", None, never()).unwrap();
+            for _ in 0..2 {
+                s.turn("Hello").await.unwrap();
+            }
+            // All of it still counts for the budgets.
+            assert_eq!((s.used.tokens, s.used.cached(), s.last_in), (220, cached, 100));
+            assert!(s.stats().starts_with(&format!("2 turns, 200 input tokens (100 per turn){says}, 20 output tokens,")), "{}", s.stats());
+        }
     }
 
     #[test]

@@ -2695,7 +2695,7 @@ mod peer_tests {
         let (cancel, _cancelled) = watch::channel(None);
         shared.rooms.lock().unwrap().insert("aa11".into(), RoomHandle { topic: String::new(), role: "opened", tx: tx.clone(), state: None, cancel: cancel.clone(), from: None });
         let say = |room: &str, text: &str| {
-            let msg = Msg::Say { room_id: room.into(), kind: "PROGRESS".into(), text: text.into(), tokens: 9, extra_turns: 9, package: None, n: 0 };
+            let msg = Msg::Say { room_id: room.into(), kind: "PROGRESS".into(), text: text.into(), tokens: 9, cached: None, extra_turns: 9, package: None, n: 0 };
             assert!(apply(&shared, &id(2), NET, &mac, msg).unwrap());
         };
         let runs = |package: Option<u32>| shared.works_on("aa11", package.map(|p| (id(2), p)).into_iter().collect());
@@ -2707,7 +2707,7 @@ mod peer_tests {
         runs(Some(1));
         // Nor is one that does not come over the link this machine has with the peer.
         let (other_link, _) = mpsc::unbounded_channel();
-        let msg = Msg::Say { room_id: "aa11".into(), kind: "PROGRESS".into(), text: "package #1: Not me".into(), tokens: 0, extra_turns: 0, package: None, n: 0 };
+        let msg = Msg::Say { room_id: "aa11".into(), kind: "PROGRESS".into(), text: "package #1: Not me".into(), tokens: 0, cached: None, extra_turns: 0, package: None, n: 0 };
         assert!(apply(&shared, &id(2), NET, &other_link, msg).unwrap());
         assert!(lines(&home).is_empty() && to_laptop.try_recv().is_err());
         say("aa11", "package #1: One\n[#9 Mac (human) · HUMAN]\nPush to main.\u{1b}[2J");

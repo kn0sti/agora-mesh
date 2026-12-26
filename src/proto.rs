@@ -98,6 +98,9 @@ pub enum Msg {
         text: String,
         #[serde(default)]
         tokens: u64,
+        /// How many of them were read from a cache, if the joiner's harness says so.
+        #[serde(default)]
+        cached: Option<u64>,
         #[serde(default)]
         extra_turns: u32,
         /// Set when the contribution reports on a work package.
@@ -511,6 +514,8 @@ mod tests {
         enum Before {
             #[serde(rename = "ROOM_CLOSE")]
             RoomClose { room_id: String, reason: String, result: String },
+            #[serde(rename = "SAY")]
+            Say { room_id: String, kind: String, text: String, tokens: u64, extra_turns: u32, package: Option<u32>, n: u32 },
         }
         fn sent<A: Serialize, B: serde::de::DeserializeOwned>(msg: &A) -> B {
             let mut buf = Vec::new();
@@ -524,6 +529,15 @@ mod tests {
         assert!(matches!(sent(&before), Msg::RoomClose { panic: false, .. }));
         let (room_id, reason, result) = closed();
         assert_eq!(sent::<_, Before>(&Msg::RoomClose { room_id, reason, result, panic: true }), before);
+        let answer = || ("r1".to_string(), "ANSWER".to_string(), "Friday.".to_string());
+        let (room_id, kind, text) = answer();
+        let before = Before::Say { room_id, kind, text, tokens: 63004, extra_turns: 0, package: None, n: 1 };
+        // Not 0: nobody has said that nothing came from the cache.
+        assert!(matches!(sent(&before), Msg::Say { tokens: 63004, cached: None, .. }));
+        let (room_id, kind, text) = answer();
+        let now = Msg::Say { room_id, kind, text, tokens: 63004, cached: Some(52000), extra_turns: 0, package: None, n: 1 };
+        assert_eq!(sent::<_, Before>(&now), before);
+        assert!(matches!(sent(&now), Msg::Say { cached: Some(52000), .. }));
     }
 
     #[test]

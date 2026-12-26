@@ -46,19 +46,20 @@ check "then equal turns, joiner first" 'grep -q "#4 Heimserver · PROPOSAL · 2 
 check "both logs hold the same 6 messages" '[ "$(grep -c "^\[#" "$LOG")" = 6 ] && [ "$(grep -c "^\[#" "$T/b/rooms/$ROOM/log.md")" = 6 ]'
 check "the joiner has the result too" 'wait_for 5 "grep -q FINAL \"$T/b/rooms/$ROOM/result.md\""'
 check "rooms are gone after closing" 'wait_for 5 "a rooms | grep -q \"no rooms\" && b rooms | grep -q \"no rooms\""'
-check "tokens of all peers are added up (7 turns x 110)" 'grep -q "all peers: 770 tokens" "$T/out1"'
+check "tokens of all peers are added up (7 turns x 110), and nothing is said of a cache that nobody reports" 'grep -q "all peers: 770 tokens; took" "$T/out1"'
 check "agora wait returns the result of a closed room" 'a wait "$ROOM" | grep -q "FINAL: the agreed plan."'
 
 # 2. From level 2 on the invitation is accepted automatically; budgets end a stubborn discussion.
 b trust Mac --level 2 >/dev/null
 check "trust changes only what is given" 'b trust Mac --rights read | grep -q "level 2 and rights read" && b trust Mac --rights full | grep -q "level 2 and rights full"'
-export FAKE_STUBBORN=1; restart
+export FAKE_STUBBORN=1 FAKE_CACHED=80; restart; unset FAKE_CACHED
 a discuss "Argue forever" --with Heimserver --turns 2 > "$T/out2" 2>&1
 check "auto-accepted at level 2 and stopped by the turn budget" 'grep -q "closed: turn budget used up" "$T/out2"'
 check "without consensus the human gets an overview" 'grep -q "OVERVIEW" "$T/out2"'
 check "exactly 2 turns per peer after the briefing (7 messages)" 'grep -q "; 7 messages;" "$T/out2"'
+check "the last line says how many tokens came from the cache, here and in all" 'grep -q "this peer: 5 turns, 500 input tokens (100 per turn), 400 of them read from the cache, 50 output tokens, .*; all peers: 880 tokens, 640 of them read from the cache; took" "$T/out2"'
 a discuss "Argue expensively" --turns 20 --tokens 500 > "$T/out2b" 2>&1
-check "the token budget stops the room" 'grep -q "closed: token budget used up" "$T/out2b"'
+check "the token budget stops the room, tokens from the cache included" 'grep -q "closed: token budget used up" "$T/out2b"'
 check "it stops at the first turn over the budget (5 messages)" 'grep -q "; 5 messages;" "$T/out2b"'
 
 # 3. A human can speak in a running room, and `agora panic` stops it.

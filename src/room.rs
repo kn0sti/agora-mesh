@@ -14,7 +14,7 @@ use tokio::sync::{mpsc, watch};
 use crate::daemon::Shared;
 use crate::project::{self, Branch, Found, GIT_TIMEOUT, NewCommits, Worked};
 use crate::proto::{self, KINDS, Member, Msg, Participant};
-use crate::session::{Session, Stop, Stopped, is_limit};
+use crate::session::{Session, Stop, Stopped, Used, is_limit};
 use crate::state::{append_private, home, private_dir, write_private};
 use crate::text;
 
@@ -511,7 +511,7 @@ fn write_stats(
     let closed_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let mut v = serde_json::json!({
         "room": room_id, "topic": topic, "role": role, "reason": reason, "messages": messages, "closed_at": closed_at,
-        "turns": session.turns, "tokens_in": session.tokens_in, "tokens_out": session.tokens_out,
+        "turns": session.turns, "tokens_in": session.tokens_in, "tokens_out": session.tokens_out, "tokens_cached": session.used.cached(),
         "model_s": session.busy.as_secs(), "duration_s": took.as_secs(), "model": session.model,
         "harness": session.harness, "tokens_estimated": session.estimated,
     });
@@ -537,7 +537,7 @@ struct Opener {
     session: Session,
     dir: PathBuf,
     /// Tokens each joiner's session reported so far.
-    joiner_tokens: HashMap<String, u64>,
+    joiner_tokens: HashMap<String, Used>,
     token_budget: u64,
     state: watch::Sender<RoomState>,
     /// Peers that reported a usage limit in this room.
@@ -745,13 +745,14 @@ pub async fn run_opener(
     let stats = room.session.stats();
     append(&room.dir, "log.md", &format!("\n---\nClosed: {reason}. This peer: {stats}."));
     write_private(&room.dir.join("result.md"), &result)?;
-    let total = room.total_tokens();
-    let peers: serde_json::Map<String, serde_json::Value> = room.joiners.iter().map(|j| (j.name.clone(), room.joiner_tokens.get(&j.id).copied().unwrap_or(0).into())).collect();
-    write_stats(&room.dir, &room.room_id, &topic, "opened", &reason, room.log.len(), &room.session, Some((total, peers)), started.elapsed());
+    let total = room.used();
+    let peers: serde_json::Map<String, serde_json::Value> =
+        room.joiners.iter().map(|j| (j.name.clone(), room.joiner_tokens.get(&j.id).map_or(0, |used| used.tokens).into())).collect();
+    write_stats(&room.dir, &room.room_id, &topic, "opened", &reason, room.log.len(), &room.session, Some((total.tokens, peers)), started.elapsed());
     let closing = outcome.map(|(reason, result)| {
         let no_work = if reason == "consensus" { "no work phase; " } else { "" };
         format!(
-            "{result}\n\n[room {} closed: {reason}; {} messages; {no_work}this peer: {stats}; all peers: {total} tokens, cache reads included; took {}s]",
+            "{result}\n\n[room {} closed: {reason}; {} messages; {no_work}this peer: {stats}; all peers: {total}; took {}s]",
             room.room_id,
             room.log.len(),
             started.elapsed().as_secs()
@@ -1197,11 +1198,11 @@ The room is closed now and no work phase follows, because no split of work was a
                 }
             };
             match ev {
-                Some(RoomEvent::Remote(p, Msg::Say { kind, text, tokens, package: Some(id), n, .. })) if kind != "HUMAN" => {
+                Some(RoomEvent::Remote(p, Msg::Say { kind, text, tokens, cached, package: Some(id), n, .. })) if kind != "HUMAN" => {
                     if !self.fresh(&p, n) {
                         continue;
                     }
-                    self.joiner_tokens.insert(p.clone(), tokens);
+                    self.joiner_tokens.insert(p.clone(), Used::new(tokens, cached));
                     let known = matches!(kind.as_str(), "DONE" | "LIMIT");
                     return Ok((p, id, if known { kind } else { "BLOCKED".to_string() }, text::message(&text)));
                 }
@@ -1216,8 +1217,15 @@ The room is closed now and no work phase follows, because no split of work was a
         }
     }
 
+    /// What all sessions of the room have used so far.
+    fn used(&self) -> Used {
+        let mine = [Some(&self.session), self.work_session.as_ref()].into_iter().flatten().map(|s| s.used);
+        mine.chain(self.joiner_tokens.values().copied()).fold(Used::default(), |a, b| a + b)
+    }
+
+    /// What the budgets go by. It counts the same whether it came from the cache or not.
     fn total_tokens(&self) -> u64 {
-        self.session.tokens() + self.work_session.as_ref().map_or(0, |s| s.tokens()) + self.joiner_tokens.values().sum::<u64>()
+        self.used().tokens
     }
 
     /// The first peer after `after` in the speaking order that still has turns.
@@ -1554,11 +1562,11 @@ The room is closed now and no work phase follows, because no split of work was a
                 }
             };
             match ev {
-                Some(RoomEvent::Remote(p, Msg::Say { kind, text, tokens, package: None, n, .. })) if p == speaker && kind != "HUMAN" => {
+                Some(RoomEvent::Remote(p, Msg::Say { kind, text, tokens, cached, package: None, n, .. })) if p == speaker && kind != "HUMAN" => {
                     if !self.fresh(&p, n) {
                         continue;
                     }
-                    self.joiner_tokens.insert(p, tokens);
+                    self.joiner_tokens.insert(p, Used::new(tokens, cached));
                     // Other kinds are the daemon's own and mean something else here.
                     let known = KINDS.contains(&kind.as_str()) || matches!(kind.as_str(), "KNOWN_MISSING" | "LIMIT");
                     return Ok((if known { kind } else { "PROPOSAL".to_string() }, text::message(&text)));
@@ -1654,15 +1662,15 @@ async fn ask_and_wait(
         match ev {
             Some(RoomEvent::Remote(p, Msg::RoomJoin { .. })) if p == other.id => joined = true,
             Some(RoomEvent::Remote(p, Msg::RoomDecline { reason, .. })) if p == other.id => bail!("{} declined: {reason}", other.name),
-            Some(RoomEvent::Remote(p, Msg::Say { kind, text, tokens, .. })) if p == other.id => {
+            Some(RoomEvent::Remote(p, Msg::Say { kind, text, tokens, cached, .. })) if p == other.id => {
                 let (kind, text) = (proto::clean_kind(&kind), text::clean(&text));
                 append(&dir, "log.md", &format!("[{} · {kind}]\n{text}\n", other.name));
                 if kind != "ANSWER" {
                     bail!("{}: {text}", other.name);
                 }
                 let did = if mode == Mode::Task { "reported back after" } else { "answered in" };
-                let closing =
-                    format!("{text}\n\n[{} {did} {}s using {tokens} tokens, cache reads included; none were used on this machine]", other.name, started.elapsed().as_secs());
+                let used = Used::new(tokens, cached);
+                let closing = format!("{text}\n\n[{} {did} {}s using {used}; none were used on this machine]", other.name, started.elapsed().as_secs());
                 write_private(&dir.join("result.md"), &text)?;
                 write_private(&dir.join("closing.md"), &closing)?;
                 return Ok(closing);
@@ -1845,7 +1853,8 @@ This answer needs no kind on the first line.{project_note}\n\nQuestion: {}",
         };
         append(&dir, "log.md", &format!("[{my_name} · {kind}]\n{text}\n"));
         write_private(&dir.join("result.md"), &text)?;
-        shared.send_to(&invite.from, Msg::Say { room_id: invite.room_id.clone(), kind, text, tokens: session.tokens(), extra_turns: 0, package: None, n: 1 });
+        let (tokens, cached) = (session.used.tokens, session.used.cached());
+        shared.send_to(&invite.from, Msg::Say { room_id: invite.room_id.clone(), kind, text, tokens, cached, extra_turns: 0, package: None, n: 1 });
         write_stats(&dir, &invite.room_id, &invite.topic, "answered", "answered", 1, &session, None, started.elapsed());
         return Ok("answered".into());
     }
@@ -1875,12 +1884,12 @@ This answer needs no kind on the first line.{project_note}\n\nQuestion: {}",
     let mut criticized = false;
     let mut requeue: VecDeque<RoomEvent> = VecDeque::new();
     let room = invite.room_id.clone();
-    let say = |said: &mut u32, kind: String, text: String, tokens: u64, extra_turns: u32, package: Option<u32>| {
+    let say = |said: &mut u32, kind: String, text: String, used: Used, extra_turns: u32, package: Option<u32>| {
         *said += 1;
-        Msg::Say { room_id: room.clone(), kind, text, tokens, extra_turns, package, n: *said }
+        Msg::Say { room_id: room.clone(), kind, text, tokens: used.tokens, cached: used.cached(), extra_turns, package, n: *said }
     };
     let outcome: Result<String> = loop {
-        let used = |session: &Session, work: &Option<Session>| session.tokens() + work.as_ref().map_or(0, |s| s.tokens());
+        let used = |session: &Session, work: &Option<Session>| session.used + work.as_ref().map(|s| s.used).unwrap_or_default();
         if asked.is_none()
             && requeue.is_empty()
             && let Some(h) = held.front()
@@ -2059,7 +2068,7 @@ This answer needs no kind on the first line.{project_note}\n\nQuestion: {}",
                 let tell = |line: &str| {
                     log_progress(&invite.room_id, &my_name, line);
                     // No package and no number: it is no report, and nothing is counted or sent again.
-                    let msg = Msg::Say { room_id: invite.room_id.clone(), kind: PROGRESS.into(), text: line.into(), tokens: 0, extra_turns: 0, package: None, n: 0 };
+                    let msg = Msg::Say { room_id: invite.room_id.clone(), kind: PROGRESS.into(), text: line.into(), tokens: 0, cached: None, extra_turns: 0, package: None, n: 0 };
                     shared.send_to(&invite.from, msg);
                 };
                 let mut turn = telling(worker.turn(&prompt), &mut progress, tell).await;
@@ -2165,7 +2174,7 @@ mod opener_tests {
         let work = WorkOptions { approve, minutes: 1, tokens: 0 };
         tokio::spawn(run_opener(shared.clone(), "cc33".into(), "Plan it".into(), vec![mac], 3, 1_000_000, false, None, None, work, None, rx, state, cancelled));
         let say = |kind: &str, text: &str, n: u32| {
-            let msg = Msg::Say { room_id: "cc33".into(), kind: kind.into(), text: text.into(), tokens: 0, extra_turns: 0, package: None, n };
+            let msg = Msg::Say { room_id: "cc33".into(), kind: kind.into(), text: text.into(), tokens: 0, cached: None, extra_turns: 0, package: None, n };
             events.try_send(RoomEvent::Remote(id(2), msg)).unwrap();
         };
         events.try_send(RoomEvent::Remote(id(2), Msg::RoomJoin { room_id: "cc33".into() })).unwrap();
@@ -2223,6 +2232,50 @@ This is incomplete. Compared as on origin, but the last report does not say that
     }
 
     #[tokio::test]
+    async fn the_closing_line_says_what_came_from_the_cache_as_far_as_it_is_known() {
+        // What the session here reports with each of its four turns, or five with a package, and what the other peer says.
+        for (own, cached, own_cached, all) in [
+            ("FAKE_CACHED = \"80\"", Some(600), Some(320), "1440 tokens, 920 of them read from the cache"),
+            ("FAKE_CACHED = \"80\"", Some(5000), Some(320), "1440 tokens, 1320 of them read from the cache"),
+            ("FAKE_CACHED = \"80\"", None, Some(320), "1440 tokens, at least 320 of them read from the cache"),
+            ("", Some(600), None, "1440 tokens, at least 600 of them read from the cache"),
+            ("", None, None, "1440 tokens"),
+            ("FAKE_CACHED = \"80\"\nFAKE_SPLIT = \"1\"", Some(600), Some(400), "2550 tokens, 1000 of them read from the cache"),
+        ] {
+            let home = Home::new().with_fake_sessions_that(own);
+            let mac = member(2, "Mac", "full");
+            let shared = Shared::for_test("Heimserver", key(1), vec![network(vec![mac.clone()])]).await;
+            let (_, mut sent) = shared.link(&id(2));
+            let (events, rx) = mpsc::channel(64);
+            let (state, _states) = watch::channel(RoomState::Running);
+            let (_cancel, cancelled) = watch::channel(None);
+            let work = WorkOptions { approve: false, minutes: 1, tokens: 0 };
+            let room = run_opener(shared.clone(), "cc33".into(), "Plan it".into(), vec![mac], 3, 1_000_000, false, None, None, work, None, rx, state, cancelled);
+            let room = tokio::spawn(room);
+            let say = |kind: &str, n: u32, package: Option<u32>| {
+                let tokens = if package.is_some() { 2000 } else { 1000 };
+                let msg = Msg::Say { room_id: "cc33".into(), kind: kind.into(), text: "Yes.".into(), tokens, cached, extra_turns: 0, package, n };
+                events.try_send(RoomEvent::Remote(id(2), msg)).unwrap();
+            };
+            events.try_send(RoomEvent::Remote(id(2), Msg::RoomJoin { room_id: "cc33".into() })).unwrap();
+            loop {
+                match tokio::time::timeout(Duration::from_secs(20), sent.recv()).await.expect("the room goes on").unwrap() {
+                    Msg::Discuss { seq: 1, .. } => say("KNOWN_MISSING", 1, None),
+                    Msg::Discuss { seq: 3, .. } => say("PROPOSAL", 2, None),
+                    Msg::Discuss { seq: 5, .. } => say("CONSENSUS", 3, None),
+                    Msg::Work { package, .. } => say("DONE", 4, Some(package)),
+                    Msg::RoomClose { .. } => break,
+                    _ => {}
+                }
+            }
+            let closing = room.await.unwrap().unwrap();
+            assert!(closing.contains(&format!("; all peers: {all}; took ")), "{closing}");
+            let stats: serde_json::Value = serde_json::from_str(&home.read("rooms/cc33/stats.json")).unwrap();
+            assert!(all.starts_with(&format!("{} tokens", stats["all_peers_tokens"])) && stats["tokens_cached"].as_u64() == own_cached, "{stats}");
+        }
+    }
+
+    #[tokio::test]
     async fn the_peers_are_told_why_the_room_was_stopped() {
         for (kind, why) in [("PANIC", "room stopped by `agora panic`"), ("STOP", "the daemon of the machine that opened the room was stopped")] {
             let home = Home::new().with_fake_sessions_that("FAKE_SPLIT = \"1\"");
@@ -2258,7 +2311,7 @@ This is incomplete. Compared as on origin, but the last report does not say that
         let mut n = 0;
         let mut say = |kind: &str, text: &str, package: Option<u32>| {
             n += 1;
-            let msg = Msg::Say { room_id: "cc33".into(), kind: kind.into(), text: text.into(), tokens: 0, extra_turns: 0, package, n };
+            let msg = Msg::Say { room_id: "cc33".into(), kind: kind.into(), text: text.into(), tokens: 0, cached: None, extra_turns: 0, package, n };
             events.try_send(RoomEvent::Remote(id(2), msg)).unwrap();
         };
         events.try_send(RoomEvent::Remote(id(2), Msg::RoomJoin { room_id: "cc33".into() })).unwrap();
@@ -2459,11 +2512,55 @@ mod joiner_tests {
             let asking = tokio::spawn(run_ask(shared.clone(), "dd44".into(), "Tidy up".into(), mac, None, Mode::Task, None, rx));
             assert!(matches!(sent.recv().await, Some(Msg::RoomInvite { mode, .. }) if mode == "task"));
             events.send(RoomEvent::Remote(id(2), Msg::RoomJoin { room_id: "dd44".into() })).await.unwrap();
-            let answer = Msg::Say { room_id: "dd44".into(), kind: "ANSWER".into(), text: "DONE".into(), tokens: 0, extra_turns: 0, package: None, n: 1 };
+            let answer = Msg::Say { room_id: "dd44".into(), kind: "ANSWER".into(), text: "DONE".into(), tokens: 0, cached: None, extra_turns: 0, package: None, n: 1 };
             events.send(if how == "panic" { RoomEvent::Stop(Stop::Panic) } else { RoomEvent::Remote(id(2), answer) }).await.unwrap();
             assert_eq!(asking.await.unwrap().is_ok(), how == "answer");
             let Some(Msg::RoomClose { room_id, reason, .. }) = sent.recv().await else { panic!("{how}: the peer is told") };
             assert_eq!((room_id.as_str(), reason.as_str()), ("dd44", if how == "answer" { "answered" } else { "nobody waits for the answer any more" }));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_says_what_of_its_tokens_came_from_the_cache() {
+        for (cached, says) in [
+            (Some(52000), "using 63004 tokens, 52000 of them read from the cache; none were used on this machine]"),
+            (Some(u64::MAX), "using 63004 tokens, 63004 of them read from the cache; none were used on this machine]"),
+            // A peer before 0.8.0, or one whose harness does not report it.
+            (None, "using 63004 tokens; none were used on this machine]"),
+        ] {
+            let _home = Home::new();
+            let mac = member(2, "Mac", "full");
+            let shared = Shared::for_test("Heimserver", key(1), vec![network(vec![mac.clone()])]).await;
+            let _link = shared.link(&id(2));
+            let (events, rx) = mpsc::channel(8);
+            let answer = Msg::Say { room_id: "dd44".into(), kind: "ANSWER".into(), text: "Friday.".into(), tokens: 63004, cached, extra_turns: 0, package: None, n: 1 };
+            events.send(RoomEvent::Remote(id(2), answer)).await.unwrap();
+            let closing = run_ask(shared, "dd44".into(), "When?".into(), mac, None, Mode::Ask, None, rx).await.unwrap();
+            assert!(closing.ends_with(says), "{closing}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_contribution_carries_what_came_from_the_cache() {
+        for (setting, one_turn, two_turns) in [("FAKE_CACHED = \"80\"", Some(80), Some(160)), ("", None, None)] {
+            for mode in [Mode::Ask, Mode::Room] {
+                let _home = Home::new().with_fake_sessions_that(setting);
+                let mut room = Joined::new("full", |i, _| (i.mode, i.lean) = (mode, mode == Mode::Room)).await;
+                assert_eq!(room.next().await.0, "JOINED");
+                let mut counted = Vec::new();
+                if mode == Mode::Room {
+                    let (from, from_name, next) = (id(2), "Mac".into(), Some(id(1)));
+                    room.opener_says(Msg::Discuss { room_id: ROOM.into(), seq: 1, from, from_name, kind: "BRIEF".into(), text: "Goal.".into(), turns_left: 0, next }).await;
+                    // Done in a session of its own, whose tokens are added.
+                    room.work(1, "backend", "agora/0a1b2c3d/heimserver").await;
+                }
+                while counted.len() < if mode == Mode::Room { 2 } else { 1 } {
+                    if let Msg::Say { tokens, cached, .. } = tokio::time::timeout(Duration::from_secs(20), room.sent.recv()).await.unwrap().unwrap() {
+                        counted.push((tokens, cached));
+                    }
+                }
+                assert_eq!(counted, [(110, one_turn), (220, two_turns)][..counted.len()]);
+            }
         }
     }
 
