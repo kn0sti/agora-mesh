@@ -1670,8 +1670,7 @@ A member on which this machine has limited rights (`read` or `talk`) does not: r
 fn approve_again(shared: &Arc<Shared>, name: &str, level: u8, rights: &str, check: impl Fn(&str) -> Result<()>) -> Result<String> {
     let networks = {
         let mut state = shared.state.lock().unwrap();
-        let known = state.former.iter().filter(|f| f.revoked && f.peer.name == name && state.network(&f.network).is_some_and(|n| n.status == NetStatus::Active));
-        let known: Vec<(String, String)> = known.map(|f| (f.network.clone(), f.peer.id.clone())).collect();
+        let mut known: Vec<(String, String)> = state.former.iter().filter(|f| f.revoked && f.peer.name == name).map(|f| (f.network.clone(), f.peer.id.clone())).collect();
         if known.is_empty() {
             bail!("no join request from \"{name}\" (see `agora status`)");
         }
@@ -1679,6 +1678,14 @@ fn approve_again(shared: &Arc<Shared>, name: &str, level: u8, rights: &str, chec
             bail!("several revoked peers were named \"{name}\"; it has to ask to join again");
         }
         check(&known[0].1)?;
+        let id = known[0].1.clone();
+        known.retain(|(network, _)| state.network(network).is_some_and(|n| n.status == NetStatus::Active));
+        if known.is_empty() {
+            // It was revoked in a network this machine is no longer in, and is kept out of the others for that.
+            members::lift_revocation(&mut state, &id);
+            state.save()?;
+            return Ok(format!("\"{name}\" is no longer kept out. Its limits stay until `agora trust` changes them. Where it is no member any more, it has to ask to join."));
+        }
         for (network, id) in &known {
             members::approve(&mut state, network, Member { name: name.to_string(), id: id.clone(), level, rights: rights.to_string(), ask: false })?;
         }
@@ -2225,6 +2232,25 @@ mod peer_tests {
         command(&shared, &request("approve", &[("name", "Laptop"), ("rights", "read")])).unwrap();
         assert_eq!(member(&shared, &id(3)).unwrap().rights, "read");
         assert_eq!(command(&shared, &request("approve", &[("name", "Laptop")])).unwrap_err().to_string(), "no join request from \"Laptop\" (see `agora status`)");
+    }
+
+    #[tokio::test]
+    async fn a_revocation_in_a_network_that_is_gone_can_be_lifted() {
+        let _home = Home::new();
+        let shared = daemon("read").await;
+        command(&shared, &request("revoke", &[("name", "Laptop")])).unwrap();
+        shared.state.lock().unwrap().networks[0].id = "0d0e0f".into();
+        let (mac, _to_mac) = shared.link(&id(2));
+        let list = |version: u64| {
+            let members = [(1, "Heimserver"), (2, "Mac"), (3, "Laptop")].map(|(n, name)| testing::member(n, name, "full")).to_vec();
+            Msg::Members { network: "0d0e0f".into(), members, version }
+        };
+        apply(&shared, &id(2), "0d0e0f", &mac, list(20)).unwrap();
+        assert!(member(&shared, &id(3)).is_none());
+        assert!(command(&shared, &request("approve", &[("name", "Laptop")])).unwrap().contains("no longer kept out"));
+        assert!(command(&shared, &request("approve", &[("name", "Laptop")])).is_err());
+        apply(&shared, &id(2), "0d0e0f", &mac, list(40)).unwrap();
+        assert_eq!(member(&shared, &id(3)).unwrap().rights, "read");
     }
 
     #[tokio::test]

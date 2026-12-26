@@ -23,6 +23,9 @@ const MAX_BY_LIMITED: usize = 50;
 /// member that refused it would miss the revocations of an honest peer whose
 /// counter somebody else has pushed.
 const MAX_AHEAD: u64 = 1 << 24;
+/// The same for a peer with limited rights, which only makes our next change
+/// count further. Whatever it sends, the others see nothing odd in our list.
+const MAX_AHEAD_BY_LIMITED: u64 = 1000;
 /// A network that is joined may have counted this far. It leaves room for more.
 const MAX_JOINED: u64 = 1 << 62;
 /// How many former members are remembered besides those revoked here.
@@ -100,9 +103,14 @@ pub fn approve(state: &mut State, network: &str, mut peer: Member) -> Result<Mem
     net.peers.retain(|m| m.id != peer.id);
     net.peers.push(peer.clone());
     state.former.retain(|f| !(f.network == network && f.peer.id == peer.id));
-    // It was revoked as a peer, not as a member of one network.
-    state.former.iter_mut().filter(|f| f.peer.id == peer.id).for_each(|f| f.revoked = false);
+    lift_revocation(state, &peer.id);
     Ok(peer)
+}
+
+/// A human on this machine lets a peer in again. It was revoked as a peer, not
+/// as a member of one network.
+pub fn lift_revocation(state: &mut State, id: &str) {
+    state.former.iter_mut().filter(|f| f.peer.id == id).for_each(|f| f.revoked = false);
 }
 
 /// A human on this machine revoked a peer: it leaves every network, and no
@@ -126,7 +134,7 @@ pub fn revoke(state: &mut State, id: &str) -> Vec<String> {
 /// let in with that. Everybody else that was revoked here stays out, and limits
 /// set earlier still hold. Returns the names of those that stay out.
 pub fn joining(state: &mut State, network: &str, opener: &str) -> Vec<String> {
-    state.former.iter_mut().filter(|f| f.peer.id == opener).for_each(|f| f.revoked = false);
+    lift_revocation(state, opener);
     state.former.iter().filter(|f| f.network == network && f.revoked).map(|f| f.peer.name.clone()).collect()
 }
 
@@ -157,10 +165,11 @@ pub fn receive(state: &mut State, me: &str, from: &str, network: &str, list: Vec
         bail!("ignoring a member list with more than {MAX_MEMBERS} members");
     }
     let ours = net.version;
-    // What we make of its counter, for our own.
-    let counted = version.min(if joining { MAX_JOINED } else { ours.saturating_add(MAX_AHEAD) });
     // A peer that is limited here does not decide who else is a member here.
     let may_remove = joining || sender.as_ref().is_some_and(|m| m.rights == "full");
+    // What we make of its counter, for our own.
+    let ahead = if may_remove { MAX_AHEAD } else { MAX_AHEAD_BY_LIMITED };
+    let counted = version.min(if joining { MAX_JOINED } else { ours.saturating_add(ahead) });
 
     if !list.iter().any(|m| m.id == me) {
         if joining {
@@ -624,15 +633,16 @@ mod tests {
         let mut mac = state(vec![member(1, "Heimserver", "full"), member(3, "Laptop", "full")]);
         for version in [1005, 1 << 40, u64::MAX] {
             let c = take(&mut heimserver, 3, &[(1, "Heimserver"), (2, "Mac"), (3, "Laptop")], version).unwrap();
-            assert_eq!((c.publish, c.reply, c.far_ahead), (false, false, version > 5 + MAX_AHEAD));
+            assert_eq!((c.publish, c.reply, c.far_ahead), (false, false, version > 1005));
         }
         assert_eq!(heimserver.networks[0].version, 5);
         // The next change here still counts past what an honest peer would have, and reaches the Mac.
         revoke(&mut heimserver, &id(3));
         let (members, version) = list(&heimserver, &id(1), NET).unwrap();
-        assert!(version > 1005);
+        assert_eq!(version, 1006);
         let c = receive(&mut mac, &id(2), &id(1), NET, members, version, false).unwrap();
-        assert_eq!((c.removed.len(), c.publish, names(&mac)), (1, false, vec!["Heimserver:full".to_string()]));
+        assert_eq!((c.removed.len(), c.publish, c.far_ahead, names(&mac)), (1, false, false, vec!["Heimserver:full".to_string()]));
+        assert_eq!(mac.networks[0].version, version);
     }
 
     #[test]
