@@ -117,17 +117,23 @@ pub fn dir(network: &str) -> Result<PathBuf> {
 /// not mistaken for an empty one and overwritten.
 fn load_strict(network: &str) -> Result<BTreeMap<String, MemEntry>> {
     let path = dir(network)?.join("entries.json");
-    if !path.exists() {
-        return Ok(BTreeMap::new());
-    }
-    let text = std::fs::read_to_string(&path)?;
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => bail!("could not read {}: {e}", path.display()),
+    };
     serde_json::from_str(&text).map_err(|e| anyhow!("{} is damaged ({e}); move it away to start over", path.display()))
 }
 
-/// The entries of a network for reading; empty if there are none or the store is unreadable.
-pub fn load(network: &str) -> BTreeMap<String, MemEntry> {
+/// The entries of a network for reading. Whoever says that one is not there needs this.
+pub fn read(network: &str) -> Result<BTreeMap<String, MemEntry>> {
     let _guard = STORE.lock().unwrap();
-    load_strict(network).unwrap_or_default()
+    load_strict(network)
+}
+
+/// The same, and empty if the store is unreadable.
+pub fn load(network: &str) -> BTreeMap<String, MemEntry> {
+    read(network).unwrap_or_default()
 }
 
 fn save(network: &str, entries: &BTreeMap<String, MemEntry>) -> Result<()> {
@@ -268,13 +274,13 @@ fn write_files(d: &Path, entries: &BTreeMap<String, MemEntry>, changed: &MemEntr
 }
 
 /// The index of a network as text for `agora memory`.
-pub fn list(network: &str, names: Names) -> String {
-    let entries = load(network);
+pub fn list(network: &str, names: Names) -> Result<String> {
+    let entries = read(network)?;
     let mut out = String::new();
     for e in entries.values().filter(|e| !e.deleted) {
         out.push_str(&format!("{:<32} {:<7} {:<14} {}\n", e.id, e.importance, names(&e.author), e.shown_title()));
     }
-    if out.is_empty() { "no entries\n".to_string() } else { out }
+    Ok(if out.is_empty() { "no entries\n".to_string() } else { out })
 }
 
 /// A note a human wrote in the Obsidian folder.

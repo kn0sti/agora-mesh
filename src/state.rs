@@ -144,10 +144,12 @@ impl State {
 
     pub fn load() -> Result<Option<State>> {
         let p = Self::path();
-        if !p.exists() {
-            return Ok(None);
-        }
-        let s = std::fs::read_to_string(&p).with_context(|| format!("reading {}", p.display()))?;
+        let s = match std::fs::read_to_string(&p) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            // Not "none": `agora setup` would then make a new identity in its place.
+            Err(e) => return Err(e).with_context(|| format!("reading {}", p.display())),
+        };
         Ok(Some(serde_json::from_str(&s).with_context(|| format!("parsing {}", p.display()))?))
     }
 
@@ -174,6 +176,18 @@ mod tests {
     use super::*;
     use crate::testing::Home;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_state_that_cannot_be_read_is_not_one_that_is_missing() {
+        let home = Home::new();
+        assert!(State::load().unwrap().is_none());
+        State::default().save().unwrap();
+        assert!(State::load().unwrap().is_some());
+        // Something that cannot be looked at: a link that leads to itself.
+        std::fs::remove_file(State::path()).unwrap();
+        std::os::unix::fs::symlink(home.0.join("state.json"), State::path()).unwrap();
+        assert!(!State::path().exists() && State::load().is_err());
+    }
 
     #[test]
     fn nobody_else_gets_into_the_data_directory() {

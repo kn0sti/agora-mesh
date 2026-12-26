@@ -1539,14 +1539,21 @@ A member on which this machine has limited rights (`read` or `talk`) does not: r
                     .map(|n| {
                         let names = author_names(shared, n);
                         let dir = memory::dir(n).map(|d| d.display().to_string()).unwrap_or_default();
-                        format!("network {n}  ({dir})\n{}", memory::list(n, &|id| name_in(&names, id)))
+                        let entries = memory::list(n, &|id| name_in(&names, id)).unwrap_or_else(|e| format!("the entries could not be read: {e}\n"));
+                        format!("network {n}  ({dir})\n{entries}")
                     })
                     .collect::<Vec<_>>()
                     .join("\n"));
             }
             let id = arg("id")?;
-            let found = networks.iter().find_map(|n| memory::load(n).remove(&id).filter(|e| !e.deleted));
-            let e = found.ok_or_else(|| anyhow!("no entry {id} (see `agora memory`)"))?;
+            let (mut found, mut unread) = (None, None);
+            for n in &networks {
+                match memory::read(n) {
+                    Ok(mut entries) => found = found.or_else(|| entries.remove(&id).filter(|e| !e.deleted)),
+                    Err(e) => unread = Some(e),
+                }
+            }
+            let e = found.ok_or_else(|| unread.unwrap_or_else(|| anyhow!("no entry {id} (see `agora memory`)")))?;
             match action.as_str() {
                 "show" => Ok(format!("{} ({}, by {})\n\n{}", e.shown_title(), e.importance, name_in(&author_names(shared, &e.network), &e.author), e.shown_body())),
                 "forget" => {
@@ -1573,13 +1580,13 @@ A member on which this machine has limited rights (`read` or `talk`) does not: r
                     *shared.blocklist.lock().unwrap() = state.blocklist.clone();
                     let mut text = format!("\"{term}\" will never be written to the shared memory or sent to a peer from this machine.");
                     let list = [term];
-                    let found: Vec<String> = state
-                        .networks
-                        .iter()
-                        .flat_map(|n| memory::load(&n.id).into_values())
-                        .filter(|e| !e.deleted && memory::blocked_entry(&list, e).is_some())
-                        .map(|e| e.id)
-                        .collect();
+                    let mut found: Vec<String> = vec![];
+                    for n in &state.networks {
+                        match memory::read(&n.id) {
+                            Ok(entries) => found.extend(entries.into_values().filter(|e| !e.deleted && memory::blocked_entry(&list, e).is_some()).map(|e| e.id)),
+                            Err(e) => text.push_str(&format!("\nWhether an entry of network {} has it already is not known: {e}", n.id)),
+                        }
+                    }
                     if !found.is_empty() {
                         text.push_str(&format!(
                             "\nThe shared memory has entries with it already: {}. They no longer leave this machine, but peers that have them keep them. `agora forget <id>` removes an entry on all peers.",
@@ -2275,6 +2282,25 @@ mod peer_tests {
         assert!(waiting_command(&shared, &project("add")).await.unwrap_err().to_string().ends_with("is not a git repository with an origin remote"));
         assert!(waiting_command(&shared, &project("remove")).await.unwrap().starts_with("Removed "));
         assert_eq!(waiting_command(&shared, &project("list")).await.unwrap(), "no projects registered");
+    }
+
+    #[tokio::test]
+    async fn a_memory_that_cannot_be_read_is_not_an_empty_one() {
+        let home = Home::new();
+        let shared = daemon("full").await;
+        let run = |cmd: &str, args: &[(&str, &str)]| command(&shared, &request(cmd, args)).map_err(|e| e.to_string());
+        run("remember", &[("text", "Text"), ("title", "Deploy")]).unwrap();
+        assert!(run("memory", &[("action", "show"), ("id", "deploy")]).unwrap().ends_with("\n\nText"));
+        assert_eq!(run("memory", &[("action", "show"), ("id", "other")]).unwrap_err(), "no entry other (see `agora memory`)");
+        assert!(!run("block", &[("action", "add"), ("term", "zorvex")]).unwrap().contains("is not known"));
+        std::fs::write(home.0.join("shared").join(NET).join("entries.json"), "{").unwrap();
+        for text in [
+            run("memory", &[("action", "list")]).unwrap(),
+            run("memory", &[("action", "show"), ("id", "deploy")]).unwrap_err(),
+            run("block", &[("action", "add"), ("term", "quorl")]).unwrap(),
+        ] {
+            assert!(text.contains("entries.json is damaged") && !text.contains("no entr"), "{text}");
+        }
     }
 
     fn members(entries: &[(u8, &str)], version: u64) -> Msg {
