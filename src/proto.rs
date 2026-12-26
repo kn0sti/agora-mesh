@@ -140,7 +140,15 @@ pub enum Msg {
     #[serde(rename = "DISCUSS_MSG")]
     Discuss { room_id: String, seq: u32, from: String, from_name: String, kind: String, text: String, turns_left: u32, next: Option<String> },
     #[serde(rename = "ROOM_CLOSE")]
-    RoomClose { room_id: String, reason: String, result: String },
+    RoomClose {
+        room_id: String,
+        reason: String,
+        result: String,
+        /// A human ended the room with `agora panic` on the opener's machine:
+        /// a package that is being built for it is not finished first.
+        #[serde(default)]
+        panic: bool,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -493,6 +501,29 @@ mod tests {
         assert!(valid_network_id("0a1b2c3d4e5f"));
         assert!(!valid_network_id("../../.claude"));
         assert!(!valid_network_id(""));
+    }
+
+    #[test]
+    fn a_message_of_another_version_is_read() {
+        /// As 0.7.0 has them.
+        #[derive(Debug, Serialize, Deserialize, PartialEq)]
+        #[serde(tag = "type")]
+        enum Before {
+            #[serde(rename = "ROOM_CLOSE")]
+            RoomClose { room_id: String, reason: String, result: String },
+        }
+        fn sent<A: Serialize, B: serde::de::DeserializeOwned>(msg: &A) -> B {
+            let mut buf = Vec::new();
+            ciborium::into_writer(msg, &mut buf).unwrap();
+            ciborium::from_reader(buf.as_slice()).unwrap()
+        }
+        let closed = || ("r1".to_string(), "error".to_string(), "room stopped by `agora panic`".to_string());
+        let (room_id, reason, result) = closed();
+        let before = Before::RoomClose { room_id, reason, result };
+        // It says no reason that anything goes by.
+        assert!(matches!(sent(&before), Msg::RoomClose { panic: false, .. }));
+        let (room_id, reason, result) = closed();
+        assert_eq!(sent::<_, Before>(&Msg::RoomClose { room_id, reason, result, panic: true }), before);
     }
 
     #[test]

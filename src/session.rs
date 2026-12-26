@@ -24,6 +24,8 @@ const TURN_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Stop {
     Panic,
+    /// The same on the machine that opened the room.
+    OpenerPanic,
     /// The peer that opened the room is no longer a member.
     Revoked,
     /// The daemon ends: `agora stop`, a logout or a shutdown.
@@ -34,6 +36,7 @@ impl std::fmt::Display for Stop {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Stop::Panic => "stopped by `agora panic`",
+            Stop::OpenerPanic => "stopped by `agora panic` on the machine that opened the room",
             Stop::Revoked => "the peer that opened the room is no longer a member",
             Stop::Daemon => "its daemon was stopped",
         })

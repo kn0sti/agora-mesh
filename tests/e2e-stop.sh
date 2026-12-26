@@ -46,6 +46,26 @@ check "agora panic ends the command too" '! runs b'
 wait
 check "the room is told, and closes with that package open" 'grep -A2 "Heimserver · BLOCKED" "$T/a/rooms/$(newest a)/log.md" | grep -q "stopped by .agora panic." && grep -q "closed: work finished with open packages" "$T/out1"'
 
+# The same on the machine that opened the room: nobody follows it any more, so the package of the other machine ends too.
+rm -f "$T/b/command.log"
+(cd "$T/repoA" && a discuss "Build it, and panic here" --with Heimserver --turns 3 --remember none > "$T/out1b" 2>&1) &
+wait_for 30 '[ -s "$T/b/command.log" ]'
+ROOM1B="$(newest b)"
+BRANCH="agora/$ROOM1B/heimserver"
+git -C "$T/repoB" checkout -q -b "$BRANCH"
+git -C "$T/repoB" -c user.name=t -c user.email=t@example.org commit -q --allow-empty -m "Half of it"
+echo "not finished" > "$T/repoB/wip.txt"
+check "another machine builds a package for a room opened here" 'runs b'
+HEAD1B="$(git -C "$T/repoB" rev-parse --short "$BRANCH")"
+a panic >/dev/null
+check "agora panic here ends its session there, with the command" 'wait_for 5 "! runs b" && wait_for 5 "b rooms | grep -q \"no rooms\""'
+wait
+for f in log.md result.md; do
+  check "$f there says why, and what git knows about the branch" 'grep -A1 "Package #2 \"frontend\": .*stopped by .agora panic. on the machine that opened the room" "$T/b/rooms/$ROOM1B/$f" | grep -q "Checked on Heimserver: .$BRANCH. is at $HEAD1B \"Half of it\" and not pushed: it exists on that machine only; 1 changed file in that clone is not committed"'
+done
+check "its clone is as it was" '[ "$(git -C "$T/repoB" rev-parse --short HEAD)" = "$HEAD1B" ] && [ "$(git -C "$T/repoB" symbolic-ref --short HEAD)" = "$BRANCH" ] && [ "$(cat "$T/repoB/wip.txt")" = "not finished" ]'
+check "the command that opened the room says that it was stopped" 'grep -q "room stopped by .agora panic." "$T/out1b"'
+
 # 2. `agora stop` does the same, and the others hear of it at once, not when the machine is back.
 rm -f "$T/b/command.log"
 (cd "$T/repoA" && a discuss "Build it, and stop" --with Heimserver --turns 3 --remember none > "$T/out2" 2>&1) &
@@ -116,7 +136,8 @@ fi
 if [ "$fail" = 0 ]; then
   echo "ALL PASSED"
 else
-  for f in out1 out2 watch2 out3 out4 watch4 c1 c8 c/daemon.log out6 b.called/daemon.log b.daemon/daemon.log; do echo "--- $f"; cat "$T/$f" 2>/dev/null; done
+  for f in out1 out1b out2 watch2 out3 out4 watch4 c1 c8 c/daemon.log out6 b.called/daemon.log b.daemon/daemon.log; do echo "--- $f"; cat "$T/$f" 2>/dev/null; done
+  echo "--- room log 1b on b"; cat "$T/b/rooms/$ROOM1B/log.md"
   echo "--- room log 2"; cat "$LOG2"
   echo "--- daemon log a"; tail -15 "$T/a/daemon.log"
   echo "--- daemon log b"; tail -15 "$T/b/daemon.log"

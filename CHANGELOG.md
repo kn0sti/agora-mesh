@@ -4,6 +4,10 @@ Notes for versions before 0.6.2 are on the [releases page](https://github.com/kn
 
 ## 0.8.0 (not released)
 
+### Changed
+
+- **`agora panic` on the machine that opened a room also ends the sessions of the other machines in it.** Before, a session that was building a package there finished it first, for up to an hour and for a room that nobody follows any more. Now it ends at once, with its commands, and its machine writes into the log and the result of the room what git knows about the branch. Nothing in the clone is changed. Both machines need 0.8.0 for that. After `agora stop`, a logout or a lost link a package is still finished first.
+
 ### Fixed
 
 - **What a command of a session left running ends with the session, on Linux.** A command in the background whose shell had ended was not found by `agora panic`, `agora stop` and the end of a room, and could still commit and push. Now every session has an ID of its own (`AGORA_SESSION_ID`), and all that was started with it is ended. That includes what was meant to go on, with `nohup` or in `tmux` for example: start such things yourself. On a Mac this is still not found.

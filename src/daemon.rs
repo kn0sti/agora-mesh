@@ -1106,7 +1106,7 @@ fn apply(shared: &Arc<Shared>, peer: &str, network: &str, tx: &mpsc::UnboundedSe
             if is_live_member(shared, peer, tx) {
                 let known = match shared.rooms.lock().unwrap().get(room_id) {
                     Some(room) => {
-                        let _ = room.tx.try_send(RoomEvent::Remote(peer.to_string(), msg.clone()));
+                        room.receive(peer, msg.clone());
                         true
                     }
                     None => false,
@@ -1121,7 +1121,7 @@ fn apply(shared: &Arc<Shared>, peer: &str, network: &str, tx: &mpsc::UnboundedSe
                             let took_part = std::fs::read_to_string(dir.join("members")).is_ok_and(|m| m.lines().any(|l| l == peer));
                             let result = took_part.then(|| std::fs::read_to_string(dir.join("result.md")).ok()).flatten();
                             let result = result.unwrap_or_else(|| "The room no longer exists on the opener's machine; its daemon may have restarted.".into());
-                            shared.send_to(peer, Msg::RoomClose { room_id: room_id.clone(), reason: "closed".into(), result });
+                            shared.send_to(peer, Msg::RoomClose { room_id: room_id.clone(), reason: "closed".into(), result, panic: false });
                         }
                         Msg::RoomPing { .. } if room::valid_room_id(room_id) => {
                             shared.send_to(peer, Msg::RoomDecline { room_id: room_id.clone(), reason: "its daemon restarted and lost the room".into() });
@@ -1132,7 +1132,7 @@ fn apply(shared: &Arc<Shared>, peer: &str, network: &str, tx: &mpsc::UnboundedSe
                         }
                         // Someone joins or speaks in a room that is gone here: tell it, so it does not wait.
                         Msg::RoomJoin { .. } | Msg::Say { .. } if room::valid_room_id(room_id) => {
-                            shared.send_to(peer, Msg::RoomClose { room_id: room_id.clone(), reason: "closed".into(), result: "The room is closed.".into() });
+                            shared.send_to(peer, Msg::RoomClose { room_id: room_id.clone(), reason: "closed".into(), result: "The room is closed.".into(), panic: false });
                         }
                         _ => {}
                     }

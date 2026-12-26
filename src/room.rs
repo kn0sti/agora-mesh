@@ -105,6 +105,17 @@ impl RoomHandle {
         let _ = self.cancel.send(Some(why));
         let _ = self.tx.try_send(RoomEvent::Stop(why));
     }
+
+    /// Puts a peer's message into the room's queue. A room that builds a package
+    /// reads it only afterwards. That is too late if a human ended the room with
+    /// `agora panic`, which only the peer that opened it can say.
+    pub fn receive(&self, peer: &str, msg: Msg) {
+        let panic = matches!(msg, Msg::RoomClose { panic: true, .. }) && self.from.as_deref() == Some(peer);
+        let _ = self.tx.try_send(RoomEvent::Remote(peer.to_string(), msg));
+        if panic {
+            self.stop(Stop::OpenerPanic);
+        }
+    }
 }
 
 /// Kinds a discussion session writes itself, so it need not be told them again.
@@ -715,7 +726,9 @@ pub async fn run_opener(
         None => topic.clone(),
     };
     // However the stop got through, the peers and the human are told of it in the same words.
-    let outcome = room.run(&brief_topic).await.map_err(|e| match *room.cancel.borrow() {
+    let outcome = room.run(&brief_topic).await;
+    let stopped = if outcome.is_err() { *room.cancel.borrow() } else { None };
+    let outcome = outcome.map_err(|e| match stopped {
         Some(Stop::Daemon) => anyhow!("the daemon of the machine that opened the room was stopped"),
         Some(why) => anyhow!("room {why}"),
         None => e,
@@ -726,7 +739,8 @@ pub async fn run_opener(
         Err(e) => ("error".to_string(), e.to_string()),
     };
     for j in &room.joiners {
-        room.shared.send_to(&j.id, Msg::RoomClose { room_id: room.room_id.clone(), reason: reason.clone(), result: result.clone() });
+        let close = Msg::RoomClose { room_id: room.room_id.clone(), reason: reason.clone(), result: result.clone(), panic: stopped == Some(Stop::Panic) };
+        room.shared.send_to(&j.id, close);
     }
     let stats = room.session.stats();
     append(&room.dir, "log.md", &format!("\n---\nClosed: {reason}. This peer: {stats}."));
@@ -1582,7 +1596,7 @@ pub async fn run_ask(
     // However it ended, nobody waits for an answer any more. A task that still
     // waits for a human over there must not start after this.
     let reason = if answer.is_ok() { "answered" } else { "nobody waits for the answer any more" };
-    shared.send_to(&to, Msg::RoomClose { room_id, reason: reason.into(), result: String::new() });
+    shared.send_to(&to, Msg::RoomClose { room_id, reason: reason.into(), result: String::new(), panic: false });
     answer
 }
 
@@ -2060,15 +2074,23 @@ This answer needs no kind on the first line.{project_note}\n\nQuestion: {}",
                     shared.send_to(&invite.from, Msg::RoomDecline { room_id: invite.room_id.clone(), reason: Stop::Daemon.to_string() });
                     break Ok(Stop::Daemon.to_string());
                 }
+                let given_up = turn.is_err() && *cancel.borrow() == Some(Stop::OpenerPanic);
                 let (kind, text) = report(turn, &my_name, has_clone.then_some(work_dir.as_path()), &branch).await;
+                // The room is gone and takes no report, so what is left of the package is said here.
+                if given_up {
+                    let text = format!("Package #{package} \"{}\": {text}\n", text::one_line(&title, 80));
+                    append(&dir, "log.md", &text);
+                    write_private(&dir.join("result.md"), &text)?;
+                    break Ok(Stop::OpenerPanic.to_string());
+                }
                 let m = say(&mut said, kind, text, used(&session, &work_session), 0, Some(package));
                 reports.insert(package, m.clone());
                 pending = Some(m.clone());
                 shared.send_to(&invite.from, m);
             }
-            Some(RoomEvent::Remote(p, Msg::RoomClose { reason, result, .. })) if p == invite.from => {
+            Some(RoomEvent::Remote(p, Msg::RoomClose { reason, result, panic, .. })) if p == invite.from => {
                 write_private(&dir.join("result.md"), &text::clean(&result))?;
-                break Ok(text::one_line(&reason, 200));
+                break Ok(if panic { Stop::OpenerPanic.to_string() } else { text::one_line(&reason, 200) });
             }
             Some(RoomEvent::Human(text, extra_turns)) => {
                 let m = say(&mut said, "HUMAN".to_string(), text, used(&session, &work_session), extra_turns, None);
@@ -2256,8 +2278,9 @@ This is incomplete. Compared as on origin, but the last report does not say that
                         say(if kind == "LEAVES" { "DONE" } else { kind }, report, Some(package));
                     }
                 }
-                Msg::RoomClose { result, .. } => {
+                Msg::RoomClose { result, panic, .. } => {
                     assert!(!shared.takes_progress("cc33", &id(2)));
+                    assert_eq!(panic, kind == "PANIC");
                     return result;
                 }
                 _ => {}
@@ -2311,7 +2334,24 @@ mod joiner_tests {
         }
 
         async fn opener_says(&self, msg: Msg) {
-            self.events.send(RoomEvent::Remote(id(2), msg)).await.unwrap();
+            self.gets(2, msg);
+        }
+
+        /// What the daemon does with a message of peer `n`.
+        fn gets(&self, n: u8, msg: Msg) {
+            let (tx, cancel) = (self.events.clone(), self.cancel.clone());
+            RoomHandle { topic: String::new(), role: "joined", tx, state: None, cancel, from: Some(id(2)) }.receive(&id(n), msg);
+        }
+
+        /// Why the room ended, as its log says it.
+        async fn closed(&self, home: &Home) -> String {
+            for _ in 0..500 {
+                if let Some((_, why)) = home.read(&format!("rooms/{ROOM}/log.md")).split_once("\nClosed: ") {
+                    return why.split(". This peer: ").next().unwrap().to_string();
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("the room does not end");
         }
 
         async fn work(&self, package: u32, title: &str, branch: &str) {
@@ -2403,7 +2443,7 @@ mod joiner_tests {
         // Back in touch, this machine asks whether the task still counts. The peer has restarted and says no.
         room.events.send(RoomEvent::LinkUp(id(2))).await.unwrap();
         while !matches!(tokio::time::timeout(Duration::from_secs(20), room.sent.recv()).await.unwrap().unwrap(), Msg::Resend { .. }) {}
-        room.opener_says(Msg::RoomClose { room_id: ROOM.into(), reason: "closed".into(), result: String::new() }).await;
+        room.opener_says(Msg::RoomClose { room_id: ROOM.into(), reason: "closed".into(), result: String::new(), panic: false }).await;
         assert_eq!(room.next().await, ("DECLINED".to_string(), "the peer that sent the task no longer waits for it".to_string()));
         assert!(room.shared.waiting_in(ROOM).is_none() && home.read("fake-args.log").is_empty());
     }
@@ -2715,6 +2755,70 @@ mod joiner_tests {
         room.cancel.send(Some(Stop::Daemon)).unwrap();
         // Not blocked: the opener would then leave the package where it is.
         assert_eq!(room.next().await, ("DECLINED".to_string(), "its daemon was stopped".to_string()));
+    }
+
+    const OPENER_PANIC: &str = "stopped by `agora panic` on the machine that opened the room";
+
+    /// How a room ends whose opener was stopped. An opener before 0.8.0 has only the words for it.
+    fn stopped_there(panic: bool) -> Msg {
+        Msg::RoomClose { room_id: ROOM.into(), reason: "error".into(), result: "room stopped by `agora panic`".into(), panic }
+    }
+
+    #[tokio::test]
+    async fn a_package_is_given_up_when_the_opener_panics_and_for_nothing_else() {
+        for (peer, panic) in [(2, true), (2, false), (3, true)] {
+            let home = Home::new().with_fake_sessions_that("FAKE_COMMIT = \"1\"\nFAKE_DELAY = \"4\"");
+            let clone = clone_of_shop(&home, "clone");
+            let mut room = Joined::new("full", |i, _| i.project = Some("example.org/shop".into())).await;
+            // The room's task has not run yet: it starts with the next `await`.
+            room.shared.state.lock().unwrap().projects.push(clone.to_string_lossy().into());
+            assert_eq!(room.next().await.0, "JOINED");
+            room.work(1, "backend", "agora/0a1b2c3d/heimserver").await;
+            assert_eq!(room.next().await.0, "PROGRESS");
+            let started = Instant::now();
+            room.gets(peer, stopped_there(panic));
+            let result = format!("rooms/{ROOM}/result.md");
+            if (peer, panic) != (2, true) {
+                assert_eq!(room.next().await.0, "DONE", "{peer}, {panic}");
+                if peer == 2 {
+                    assert_eq!((room.closed(&home).await.as_str(), home.read(&result).as_str()), ("error", "room stopped by `agora panic`"));
+                }
+                continue;
+            }
+            assert_eq!(room.closed(&home).await, OPENER_PANIC);
+            assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+            let (log, result) = (home.read(&format!("rooms/{ROOM}/log.md")), home.read(&result));
+            assert!(log.contains(&result), "{log}");
+            let (why, git) = result.split_once('\n').unwrap();
+            assert_eq!(why, format!("Package #1 \"backend\": the session failed: {OPENER_PANIC}"));
+            assert!(git.starts_with("Checked on Heimserver: `agora/0a1b2c3d/heimserver` is at ") && git.contains(" \"Half the work\" and not pushed"), "{git}");
+            assert!(git.ends_with("; 1 changed file in that clone is not committed.\n") && home.read("clone/wip.txt") == "not finished\n", "{git}");
+            // The room is gone there, so nothing is reported.
+            assert!(room.sent.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn neither_a_waiting_package_nor_a_turn_outlives_a_panic_of_the_opener() {
+        for waits in [true, false] {
+            let home = Home::new().with_fake_sessions_that("FAKE_DELAY = \"20\"");
+            let mut room = Joined::new("full", |_, m| m.ask = waits).await;
+            assert_eq!(room.next().await.0, "JOINED");
+            if waits {
+                room.work(1, "backend", "agora/0a1b2c3d/heimserver").await;
+                assert_eq!(room.next().await.0, "HOLD");
+                room.waits().await;
+            } else {
+                let (from, from_name, next) = (id(2), "Mac".into(), Some(id(1)));
+                room.opener_says(Msg::Discuss { room_id: ROOM.into(), seq: 1, from, from_name, kind: "BRIEF".into(), text: "Goal.".into(), turns_left: 0, next }).await;
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            room.gets(2, stopped_there(true));
+            assert_eq!(room.closed(&home).await, OPENER_PANIC);
+            assert!(room.shared.waiting_in(ROOM).is_none());
+            // Only the session that discusses was started.
+            assert_eq!(home.read("fake-args.log").lines().count(), 1);
+        }
     }
 
     #[tokio::test]
