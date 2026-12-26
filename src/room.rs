@@ -359,7 +359,8 @@ fn memory_notes(shared: &Shared, seen: &mut usize) -> String {
 /// one model agree fast; someone has to have looked for the hole.
 const CRITIC: &str = " You are the first to answer this proposal, so you are its critic. Before you agree, look for its weakest point: \
 an interface the packages do not agree on, work that overlaps or is missing, an assumption nobody checked, a result that cannot be verified. \
-If you find one, reply CRITIQUE and name it and what would fix it. If you find none, reply CONSENSUS and say in one line what you checked.";
+If you find one, reply CRITIQUE and name it and what would fix it. If you find none, reply CONSENSUS and say in one line what you checked; \
+but if the room is asked to do work and this is a PROPOSAL, which divides none, reply SPLIT_WORK with the packages.";
 
 /// True if the newest proposal is someone else's and nobody but its author has answered it yet.
 fn is_critic(entries: &[Entry], me: &str) -> bool {
@@ -420,6 +421,11 @@ async fn report(reply: Result<String>, who: &str, clone: Option<&Path>, branch: 
     (kind, format!("{text}\n{checked}"))
 }
 
+/// Where a session starts a branch that is not there yet. A clone stays on the
+/// branch of its last room; started there, a new one would hold that room's work too.
+const NEW_BRANCH: &str = "create it from the current HEAD, or from origin's main branch if HEAD is on a branch that begins with `agora/` \
+and this work does not build on it, and say in your report which one it was";
+
 fn work_prompt(package: u32, title: &str, branch: &Branch, taken_from: Option<&str>, note: Option<&str>, has_repo: bool) -> String {
     let takeover = match taken_from {
         Some(from) => {
@@ -431,7 +437,7 @@ fn work_prompt(package: u32, title: &str, branch: &Branch, taken_from: Option<&s
     let how = if has_repo {
         format!(
             "Do the work now in this repository on the branch `{branch}`: fetch origin and switch to it if it exists there, \
-otherwise create it from the current HEAD. Commit your work on it and push it to origin if you are allowed to; \
+otherwise {NEW_BRANCH}. Commit your work on it and push it to origin if you are allowed to; \
 do that after every step that stands on its own, so that another peer can go on from the branch if you are stopped. \
 End every commit message with a line `Next: <what is left of this package>`, or `Next: nothing` once it is finished."
         )
@@ -548,6 +554,13 @@ struct Pkg {
     taken_from: Option<String>,
     /// What that peer's machine reported about the branch when it stopped.
     note: Option<String>,
+}
+
+impl Pkg {
+    /// What a message about it begins with. All of it is in the WORK message.
+    fn head(&self) -> String {
+        format!("#{} {}", self.id, text::one_line(&self.title, 80))
+    }
 }
 
 /// Runs a room from invitation to result. Returns the text for the human who asked.
@@ -683,8 +696,9 @@ pub async fn run_opener(
     let peers: serde_json::Map<String, serde_json::Value> = room.joiners.iter().map(|j| (j.name.clone(), room.joiner_tokens.get(&j.id).copied().unwrap_or(0).into())).collect();
     write_stats(&room.dir, &room.room_id, &topic, "opened", &reason, room.log.len(), &room.session, Some((total, peers)), started.elapsed());
     let closing = outcome.map(|(reason, result)| {
+        let no_work = if reason == "consensus" { "no work phase; " } else { "" };
         format!(
-            "{result}\n\n[room {} closed: {reason}; {} messages; this peer: {stats}; all peers: {total} tokens; took {}s]",
+            "{result}\n\n[room {} closed: {reason}; {} messages; {no_work}this peer: {stats}; all peers: {total} tokens, cache reads included; took {}s]",
             room.room_id,
             room.log.len(),
             started.elapsed().as_secs()
@@ -847,7 +861,8 @@ Below your text the daemon adds which files were changed on more than one branch
         } else if held {
             "The room agreed on a split of the work, and the work was not started. Write the agreed plan for the human who asked: the packages, who would do which, and what was agreed about them. No kind on the first line."
         } else if reason == "consensus" {
-            "The room reached consensus. Write the agreed result for the human who asked: complete and usable on its own. No kind on the first line."
+            "The room reached consensus. Write the agreed result for the human who asked: complete and usable on its own. \
+The room is closed now and no work phase follows, because no split of work was agreed: if the topic asked for work, say in the first line that nothing was built. No kind on the first line."
         } else {
             "The room closes without consensus. Write an overview for the human who asked with three parts: agreed, disputed, and what the human has to decide. No kind on the first line."
         };
@@ -900,16 +915,11 @@ Below your text the daemon adds which files were changed on more than one branch
                 pkgs[i].owner = t.id.clone();
                 pkgs[i].taken_from = Some(old.name.clone());
                 pkgs[i].state = PkgState::Open;
-                self.publish(
-                    &me,
-                    "HANDOVER",
-                    &format!("#{} {} goes from {} to {}: {} {why}. Branch: {}", pkgs[i].id, pkgs[i].title, old.name, t.name, old.name, pkgs[i].branch),
-                    None,
-                );
+                self.publish(&me, "HANDOVER", &format!("{} goes from {} to {}: {} {why}. Branch: {}", pkgs[i].head(), old.name, t.name, old.name, pkgs[i].branch), None);
             }
             None => {
                 pkgs[i].state = PkgState::Blocked;
-                self.publish(&me, "BLOCKED", &format!("#{} {}: {} {why} and no other peer has capacity left.", pkgs[i].id, pkgs[i].title, old.name), None);
+                self.publish(&me, "BLOCKED", &format!("{}: {} {why} and no other peer has capacity left.", pkgs[i].head(), old.name), None);
             }
         }
     }
@@ -956,7 +966,7 @@ Below your text the daemon adds which files were changed on more than one branch
                 if self.work.tokens > 0 && self.total_tokens().saturating_sub(before) > self.work.tokens {
                     pkgs[i].state = PkgState::Blocked;
                     let who = self.participant(&owner);
-                    let text = format!("#{} {}\nNot started: the work phase has used more than the {} tokens it was given.", pkgs[i].id, pkgs[i].title, self.work.tokens);
+                    let text = format!("{}\nNot started: the work phase has used more than the {} tokens it was given.", pkgs[i].head(), self.work.tokens);
                     self.publish(&who, "BLOCKED", &text, None);
                     continue;
                 }
@@ -1024,7 +1034,7 @@ Below your text the daemon adds which files were changed on more than one branch
             };
             let owner = self.participant(&pkgs[i].owner);
             self.assigned.remove(&owner.id);
-            let head = format!("#{} {}", pkgs[i].id, pkgs[i].title);
+            let head = pkgs[i].head();
             if let Some(w) = self.branches.iter_mut().find(|w| w.branch == pkgs[i].branch) {
                 w.pushed = project::says_pushed(&text, &w.branch);
             }
@@ -1595,7 +1605,8 @@ async fn ask_and_wait(
                     bail!("{}: {text}", other.name);
                 }
                 let did = if mode == Mode::Task { "reported back after" } else { "answered in" };
-                let closing = format!("{text}\n\n[{} {did} {}s using {tokens} tokens; none were used on this machine]", other.name, started.elapsed().as_secs());
+                let closing =
+                    format!("{text}\n\n[{} {did} {}s using {tokens} tokens, cache reads included; none were used on this machine]", other.name, started.elapsed().as_secs());
                 write_private(&dir.join("result.md"), &text)?;
                 write_private(&dir.join("closing.md"), &closing)?;
                 return Ok(closing);
@@ -1741,10 +1752,7 @@ pub async fn run_joiner(shared: Arc<Shared>, mut invite: Invite, mut rx: mpsc::R
         let prompt = if invite.mode == Mode::Task {
             session.timeout = WORK_TIMEOUT;
             let how = if has_clone {
-                format!(
-                    " Work on the branch `{}`: create it from the current HEAD, commit on it, and push it to origin if you are allowed to.",
-                    Branch::of(&invite.room_id, &my_name)
-                )
+                format!(" Work on the branch `{}`: {NEW_BRANCH}. Commit on it, and push it to origin if you are allowed to.", Branch::of(&invite.room_id, &my_name))
             } else {
                 String::new()
             };
@@ -2692,6 +2700,15 @@ mod tests {
         let end = std::fs::File::options().write(true).open(&pipe).unwrap();
         std::fs::remove_file(&pipe).unwrap();
         drop(end);
+    }
+
+    #[test]
+    fn a_package_is_told_in_full_once() {
+        let package =
+            Pkg { id: 2, owner: String::new(), title: "Write the export. ".repeat(20), branch: Branch::of("0a1b", "Mac"), state: PkgState::Open, taken_from: None, note: None };
+        assert!(package.head().starts_with("#2 Write the export. Write") && package.head().len() < 90, "{}", package.head());
+        // A new branch does not take over what an earlier room left in the clone.
+        assert!(work_prompt(2, &package.title, &package.branch, None, None, true).contains("or from origin's main branch if HEAD is on a branch that begins with `agora/`"));
     }
 
     #[test]

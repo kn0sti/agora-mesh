@@ -38,6 +38,7 @@ ROOM="$(b rooms | sed -n 's/^invitation \([a-z0-9]*\) .*/\1/p')"
 b accept "$ROOM" >/dev/null
 wait
 check "discussion ends in consensus" 'grep -q "closed: consensus" "$T/out1"'
+check "it says that no work phase followed" 'grep -q "closed: consensus; 6 messages; no work phase;" "$T/out1"'
 check "the asking side gets the result" 'grep -q "FINAL: the agreed plan." "$T/out1"'
 LOG="$T/a/rooms/$ROOM/log.md"
 check "briefing comes first: BRIEF, KNOWN_MISSING, ANSWER" 'grep -q "#1 Mac · BRIEF" "$LOG" && grep -q "#2 Heimserver · KNOWN_MISSING" "$LOG" && grep -q "#3 Mac · ANSWER" "$LOG"'
@@ -132,7 +133,7 @@ LOG8="$T/a/rooms/$ROOM8/log.md"
 check "the peer at its limit reports it" 'grep -q "Heimserver · LIMIT" "$LOG8"'
 check "its package is handed over, branch included" 'grep -A1 "Mac · HANDOVER" "$LOG8" | grep -q "frontend goes from Heimserver to Mac.*Branch: agora/$ROOM8/heimserver"'
 check "the taker finishes both packages" '[ "$(grep -c "Mac · DONE" "$LOG8")" = 2 ] && grep -q "closed: work finished;" "$T/out8"'
-check "the peer at its limit says what it leaves behind: the last commit, not pushed, and what is not committed" 'grep -A2 "Heimserver · LIMIT" "$LOG8" | grep -q "Checked on Heimserver: .agora/$ROOM8/heimserver. is at [0-9a-f]* Half the work and not pushed: it exists on that machine only.*wip.txt"'
+check "the peer at its limit says what it leaves behind: the last commit, not pushed, and what is not committed" 'grep -A2 "Heimserver · LIMIT" "$LOG8" | grep -q "Checked on Heimserver: .agora/$ROOM8/heimserver. is at [0-9a-f]* \"Half the work\" and not pushed: it exists on that machine only.*wip.txt"'
 check "the taker is told so with the package" 'grep -q "got-the-note" "$LOG8"'
 check "the taker also asks origin itself, and is told that it could not be reached, not that nothing is there" 'grep -q "origin-not-reached" "$LOG8" && ! grep -q "nothing-to-fetch" "$LOG8"'
 check "the peer is shown at its limit afterwards" 'a status | grep -q "Heimserver.*at its usage limit"'
@@ -183,7 +184,7 @@ check "the other peer does its package meanwhile" 'wait_for 10 "grep -q \"Mac ·
 check "the room is told that the package waits for a human there" 'wait_for 10 "grep -A1 \"Heimserver · HOLD\" \"$T/a/rooms/$ROOM8E/log.md\" | grep -q \"frontend.* waits for a human on Heimserver\""'
 b go "$ROOM8E" > "$T/out8e2" 2>&1
 wait
-check "the go on the receiving machine lets it build" 'grep -q "being built on this machine" "$T/out8e2" && grep -q "closed: work finished;" "$T/out8e" && grep -q "Heimserver · DONE" "$T/a/rooms/$ROOM8E/log.md"'
+check "the go on the receiving machine lets it build" 'grep -q "^Started on this machine: package #2 \"frontend\"" "$T/out8e2" && grep -q "closed: work finished;" "$T/out8e" && grep -q "Heimserver · DONE" "$T/a/rooms/$ROOM8E/log.md"'
 (cd "$T/repoA" && a discuss "Build, and they say no" --with Heimserver --turns 3 > "$T/out8f" 2>&1) &
 wait_for 20 'b rooms | grep -q "waits for your go"'
 ROOM8F="$(b rooms | sed -n 's/^room \([a-z0-9]*\) .*/\1/p' | head -1)"
@@ -225,7 +226,7 @@ a stop >/dev/null; b stop >/dev/null; sleep 1
 a status >/dev/null; export FAKE_LIMIT=1 FAKE_COMMIT=2; b status >/dev/null; unset FAKE_LIMIT FAKE_COMMIT; both_online
 (cd "$T/repo8iA" && a discuss "Build, push, stop" --with Heimserver --turns 3 > "$T/out8i" 2>&1)
 LOG8I="$T/a/rooms/$(ls -t "$T/a/rooms" | head -1)/log.md"
-check "the peer at its limit had pushed, and says so" 'grep -A2 "Heimserver · LIMIT" "$LOG8I" | grep -q "Half the work and pushed"'
+check "the peer at its limit had pushed, and says so" 'grep -A2 "Heimserver · LIMIT" "$LOG8I" | grep -q "\"Half the work\" and pushed"'
 check "the taker reads from origin what it can fetch and what was to come next" 'grep -q "got-what-is-on-origin" "$LOG8I" && grep -q "closed: work finished;" "$T/out8i"'
 a stop >/dev/null; b stop >/dev/null; sleep 1
 a status >/dev/null; export FAKE_LIMIT=1 FAKE_COMMIT=1; b status >/dev/null; unset FAKE_LIMIT FAKE_COMMIT; both_online
@@ -283,7 +284,7 @@ export AGORA_PROGRESS_EVERY=0 FAKE_COMMIT=3; a status >/dev/null
 export FAKE_COMMIT=4 FAKE_BLOCKED=1; b status >/dev/null; unset AGORA_PROGRESS_EVERY FAKE_COMMIT FAKE_BLOCKED; both_online
 (cd "$T/repo8kA" && a discuss "Build, and keep a commit" --with Heimserver --turns 3 > "$T/out8l" 2>&1)
 LOG8L="$T/a/rooms/$(ls -t "$T/a/rooms" | head -1)/log.md"
-check "a report of a blocked package says what git says about the branch" 'grep -A3 "Heimserver · BLOCKED" "$LOG8L" | grep -q "^Checked on Heimserver: .* Kept step and not pushed"'
+check "a report of a blocked package says what git says about the branch" 'grep -A3 "Heimserver · BLOCKED" "$LOG8L" | grep -q "^Checked on Heimserver: .* \"Kept step\" and not pushed"'
 check "the result says that a branch was compared without all its commits" 'grep -q "^Checked on origin: in what could be compared, no file" "$T/out8l" && grep -q "^This is incomplete. Compared as on origin.* there: .agora/[0-9a-f]*/heimserver. of Heimserver\.$" "$T/out8l"'
 check "with AGORA_PROGRESS_EVERY=0 no commits are told" 'grep -q "Mac · DONE" "$LOG8L" && ! grep -q "^\[progress\]" "$LOG8L"'
 restart

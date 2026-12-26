@@ -1828,7 +1828,7 @@ async fn waiting_command(shared: &Arc<Shared>, req: &Request) -> Result<String> 
             }
             Ok(match (go, opened) {
                 (true, true) => format!("The work starts. `agora wait {id}` prints the result. The split:\n{}", split.unwrap_or_default()),
-                (true, false) => format!("It is being built on this machine: {}", waiting.map(|(_, what, _)| what).unwrap_or_default()),
+                (true, false) => format!("Started on this machine: {}", waiting.map(|(_, what, _)| what).unwrap_or_default()),
                 (false, true) => format!("The room closes without the work. `agora wait {id}` prints what was agreed."),
                 (false, false) => "Refused. The room is told.".to_string(),
             })

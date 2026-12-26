@@ -256,8 +256,10 @@ pub fn clean_kind(kind: &str) -> String {
     if out.is_empty() { "PROPOSAL".to_string() } else { out }
 }
 
-/// Splits a session's answer into kind and text. Falls back to `default`
-/// when the first line is not one of the allowed kinds.
+/// Splits a session's answer into kind and text. Some begin with a sentence of
+/// their own, so where there is a `default`, a later line that is nothing but
+/// a kind counts before it. A report has none: it has to begin with its kind,
+/// because what a session makes up can hold a line like that too.
 pub fn parse_kind(reply: &str, default: &str, allowed: &[&str]) -> (String, String) {
     let reply = reply.trim();
     let (first, rest) = reply.split_once('\n').unwrap_or((reply, ""));
@@ -266,9 +268,16 @@ pub fn parse_kind(reply: &str, default: &str, allowed: &[&str]) -> (String, Stri
     let head = head.trim().trim_matches(|c| c == '*' || c == '#' || c == '`' || c == '.' || c == '!').trim().to_uppercase().replace(' ', "_");
     if allowed.contains(&head.as_str()) {
         let text = format!("{}\n{}", tail.trim(), rest).trim().to_string();
-        (head, text)
-    } else {
-        (default.to_string(), reply.to_string())
+        return (head, text);
+    }
+    let bare = |line: &str| line.trim().trim_matches(['*', '`']).to_string();
+    let mut lines: Vec<&str> = reply.lines().collect();
+    match lines.iter().position(|line| allowed.contains(&bare(line).as_str())) {
+        Some(i) if !default.is_empty() => {
+            let kind = bare(lines.remove(i));
+            (kind, lines.join("\n").trim().to_string())
+        }
+        _ => (default.to_string(), reply.to_string()),
     }
 }
 
@@ -421,6 +430,20 @@ mod tests {
         assert_eq!(parse_kind("**need human**: decide\nplease", "PROPOSAL", &KINDS), ("NEED_HUMAN".into(), "decide\nplease".into()));
         assert_eq!(parse_kind("I think so", "PROPOSAL", &KINDS), ("PROPOSAL".into(), "I think so".into()));
         assert_eq!(parse_kind("CONSENSUS", "PROPOSAL", &["KNOWN_MISSING"]), ("PROPOSAL".into(), "CONSENSUS".into()));
+    }
+
+    #[test]
+    fn a_sentence_before_the_kind_does_not_make_a_proposal_of_it() {
+        assert_eq!(
+            parse_kind("I looked at the files.\n\n**CRITIQUE**\nNobody owns the tests.", "PROPOSAL", &KINDS),
+            ("CRITIQUE".into(), "I looked at the files.\n\nNobody owns the tests.".into())
+        );
+        // A heading, a word in a sentence and what is quoted are none.
+        for text in ["My plan.\n## Question\nWho tests it?", "Plan.\nAnswer\nx", "Plan.\nThen send CONSENSUS", "Plan.\n| CONSENSUS", "Plan.\nPASS: x"] {
+            assert_eq!(parse_kind(text, "PROPOSAL", &KINDS), ("PROPOSAL".into(), text.into()));
+        }
+        // A report has to begin with its kind.
+        assert_eq!(parse_kind("Bash: git push\nDONE\nPushed.", "", &["DONE", "BLOCKED"]).0, "");
     }
 
     #[test]

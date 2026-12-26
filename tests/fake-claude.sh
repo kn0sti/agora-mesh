@@ -86,7 +86,7 @@ while IFS= read -r line; do
       else
         plan=""
         case "$line" in *"The room agreed on this plan"*) plan=" got-the-plan" ;; esac
-        case "$line" in *"What is known about its state: Checked on "*"Half the work and not pushed"*"wip.txt"*) plan="$plan got-the-note" ;; esac
+        case "$line" in *"What is known about its state: Checked on "*"Half the work"*" and not pushed"*"wip.txt"*) plan="$plan got-the-note" ;; esac
         case "$line" in *"Fetched here: origin has no branch"*) plan="$plan nothing-to-fetch" ;; esac
         case "$line" in *"Not fetched here: "*"it is not known what of this package was pushed"*) plan="$plan origin-not-reached" ;; esac
         case "$line" in *"Fetched here: origin has "*"Half the work"*"what was to come next: the second half"*) plan="$plan got-what-is-on-origin" ;; esac

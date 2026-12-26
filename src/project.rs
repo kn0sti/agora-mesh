@@ -108,8 +108,10 @@ fn may_be_in_a_repository(dir: &Path) -> bool {
 
 /// Reduces the usual spellings of a remote URL to `host/owner/repo`, so that
 /// `git@github.com:Owner/Repo.git` and `https://github.com/owner/repo` match.
+/// A path on this machine keeps its capital letters: sessions are told it.
 pub fn normalize(url: &str) -> String {
-    let mut s = url.trim().to_lowercase();
+    let url = url.trim();
+    let mut s = if url.starts_with('/') { url.to_string() } else { url.to_lowercase() };
     let mut had_scheme = false;
     for scheme in ["ssh://", "https://", "http://", "git://"] {
         if let Some(rest) = s.strip_prefix(scheme) {
@@ -138,11 +140,11 @@ pub fn normalize(url: &str) -> String {
 /// The registered local clone of `url`, if this machine has one. Unknown if
 /// there is none among those that git could read, and it could not read all.
 pub fn resolve(projects: &[String], url: &str) -> Found<PathBuf> {
-    let wanted = normalize(url);
+    let wanted = normalize(url).to_lowercase();
     let mut otherwise = Found::Missing;
     for dir in projects.iter().map(PathBuf::from) {
         match locate(&dir) {
-            Found::There((u, _)) if u == wanted => return Found::There(dir),
+            Found::There((u, _)) if u.to_lowercase() == wanted => return Found::There(dir),
             Found::There(_) | Found::Missing => {}
             Found::Unknown => otherwise = Found::Unknown,
         }
@@ -168,6 +170,7 @@ mod tests {
             assert_eq!(normalize(url), want, "{url}");
         }
         assert_ne!(normalize("git@github.com:owner/other.git"), want);
+        assert_eq!(normalize("/Users/Me/Shop.git/"), "/Users/Me/Shop");
     }
 }
 
@@ -235,9 +238,17 @@ pub struct BranchFacts {
     pub commits: Vec<String>,
 }
 
-/// The last commits of a branch, newest first: short hash and subject.
+/// The commit of origin's main branch, if this clone knows which one that is.
+fn main_tip(dir: &Path, until: Instant) -> Option<String> {
+    git(dir, &["rev-parse", "--verify", "--quiet", "refs/remotes/origin/HEAD"], until)
+}
+
+/// The last commits of a branch, newest first: short hash and subject. Those
+/// of the main branch are left out, unless the branch has no others.
 fn last_commits(dir: &Path, name: &str, until: Instant) -> Vec<String> {
-    let out = git(dir, &["log", "--no-show-signature", "-4", "--format=%h %s", name, "--"], until).unwrap_or_default();
+    let log = |count: &str, without: &str| git(dir, &["log", "--no-show-signature", count, "--format=%h \"%s\"", name, without, "--"], until);
+    let own = main_tip(dir, until).and_then(|main| log("-4", &format!("^{main}")).or_else(|| log("-1", name)));
+    let out = own.or_else(|| log("-4", name)).unwrap_or_default();
     // A subject can hold a character that ends a line. What is said about the branch has to stay on one.
     out.lines().map(|l| text::one_line(l, 2000)).collect()
 }
@@ -423,8 +434,7 @@ fn changed_files(dir: &Path, branch: &Branch, other: &Branch, until: Instant) ->
     let (tip, other) = (branch.remote(), other.remote());
     // If the other peer's clone was behind, what the main branch got meanwhile is not a change of this branch.
     // A branch that was merged into the main branch already would seem to have changed nothing.
-    let main = git(dir, &["rev-parse", "--verify", "--quiet", "refs/remotes/origin/HEAD"], until)
-        .filter(|main| git_bytes(dir, &["merge-base", "--is-ancestor", &tip, main], until).is_none());
+    let main = main_tip(dir, until).filter(|main| git_bytes(dir, &["merge-base", "--is-ancestor", &tip, main], until).is_none());
     let base = git(dir, &["merge-base", &tip, &other, main.as_deref().unwrap_or(&other)], until)?;
     // A renamed file counts under both names: a change to the old one by somebody else is in its way.
     let names = git_bytes(dir, &["diff-tree", "-r", "-z", "--name-only", "--no-renames", &base, &tip, "--"], until)?;
@@ -511,29 +521,30 @@ mod branch_tests {
         let branch = Branch::of("r", "Mac");
         assert!(check_line("Mac", &branch, &none).contains("there is no branch `agora/r/mac`"));
         let local = BranchFacts {
-            head: Found::There("abc1234 Add it".into()),
+            head: Found::There("abc1234 \"Add it\"".into()),
             pushed: Some(false),
             uncommitted: Some(vec![" M a.rs".into()]),
-            commits: vec!["abc1234 Add it".into(), "def5678 Start".into()],
+            commits: vec!["abc1234 \"Add it\"".into(), "def5678 \"Start\"".into()],
         };
         let line = check_line("Mac", &branch, &local);
-        assert!(line.contains("is at abc1234 Add it and not pushed") && line.contains("; 1 changed file in that clone is not committed."));
+        assert!(line.contains("is at abc1234 \"Add it\" and not pushed") && line.contains("; 1 changed file in that clone is not committed."));
         let note = handover_note("Mac", &branch, &local);
-        assert!(note.contains("Its last commits: abc1234 Add it; def5678 Start.") && note.contains("not available to anyone else:  M a.rs."));
-        let pushed = BranchFacts { head: Found::There("abc1234 Add it".into()), pushed: Some(true), uncommitted: Some(vec![]), commits: vec!["abc1234 Add it".into()] };
-        assert_eq!(check_line("Mac", &branch, &pushed), "Checked on Mac: `agora/r/mac` is at abc1234 Add it and pushed.");
+        assert!(note.contains("Its last commits: abc1234 \"Add it\"; def5678 \"Start\".") && note.contains("not available to anyone else:  M a.rs."));
+        let pushed = BranchFacts { head: Found::There("abc1234 \"Add it\"".into()), pushed: Some(true), uncommitted: Some(vec![]), commits: vec![] };
+        assert_eq!(check_line("Mac", &branch, &pushed), "Checked on Mac: `agora/r/mac` is at abc1234 \"Add it\" and pushed.");
     }
 
     #[test]
     fn a_branch_counts_as_pushed_only_if_git_said_so() {
         let mac = Branch::of("r", "Mac");
+        // 0.6.2 writes a subject without quotes.
         let facts = |subject: &str, pushed: Option<bool>, uncommitted: Option<&[&str]>| BranchFacts {
             head: Found::There(format!("abc1234 {subject}")),
             pushed,
             uncommitted: uncommitted.map(|files| files.iter().map(|f| f.to_string()).collect()),
             commits: vec![format!("abc1234 {subject}"), "def5678 Start".into()],
         };
-        for subject in ["Add it", "Tested and pushed.", "x and pushed; y"] {
+        for subject in ["Add it", "\"Add it\"", "Tested and pushed.", "\"x and pushed; y\""] {
             for uncommitted in [Some(&[][..]), Some(&["?? a.rs"]), None] {
                 for pushed in [Some(true), Some(false), None] {
                     let f = facts(subject, pushed, uncommitted);
@@ -660,6 +671,25 @@ mod branch_tests {
         assert!(note.contains("Half the work") && note.contains("what was to come next: the second half"), "{note}");
         assert_eq!(git(&clone, &["for-each-ref", "--format=%(refname)"]).as_deref(), Some("refs/remotes/origin/agora/0a1b/mac"));
         assert!(origin_note(&clone, &Branch::of("0a1b", "Laptop"), GIT_TIMEOUT).contains("origin has no branch"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn the_last_commits_are_those_of_the_branch() {
+        let (root, clone) = origin_and_clone("own");
+        let mac = Branch::of("0a1b", "Mac");
+        git(&clone, &["fetch", "-q", "origin", "+refs/heads/*:refs/remotes/origin/*"]);
+        assert!(origin_note(&clone, &mac, GIT_TIMEOUT).contains("\"Half the work\"; "));
+        // Once this clone knows origin's main branch, what is on that is left out.
+        let start = git(&clone, &["rev-parse", "refs/remotes/origin/other^1"]).unwrap();
+        git(&clone, &["update-ref", "refs/remotes/origin/main", &start]);
+        git(&clone, &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]);
+        let note = origin_note(&clone, &mac, GIT_TIMEOUT);
+        assert!(note.contains("\"Half the work\". Its last commit says") && !note.contains("Start"), "{note}");
+        // A branch without commits of its own is still at one.
+        git(&clone, &["branch", "-q", &mac.to_string(), &start]);
+        let line = check_line("Mac", &mac, &branch_facts(&clone, &mac, soon()));
+        assert!(line.contains(&format!("is at {}", &start[..4])) && line.contains(" \"Start\" and not pushed"), "{line}");
         let _ = std::fs::remove_dir_all(root);
     }
 
