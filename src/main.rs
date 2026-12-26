@@ -672,7 +672,8 @@ fn stop() -> Result<()> {
     };
     let port = daemon.port;
     let _ = daemon.request("shutdown", HashMap::new());
-    for _ in 0..50 {
+    // It takes leave of its rooms first.
+    for _ in 0..100 {
         if TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(200)).is_err() {
             break;
         }

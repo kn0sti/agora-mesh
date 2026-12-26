@@ -12,6 +12,8 @@
 #   FAKE_COMMIT=3    commits step by step for three seconds, changes "shared notes.txt", and pushes
 #   FAKE_COMMIT=4    pushes a first step and keeps a second one, which changes "shared notes.txt", to itself
 #   FAKE_BLOCKED=1   reports a package as blocked
+#   FAKE_COMMAND=1   runs a command for 20 seconds before it reports on a package, in a process group of
+#                    its own like every command of Claude Code; it writes to $AGORA_HOME/command.log
 #   FAKE_CRITIC=1    picks a hole whenever it is asked to be a proposal's critic
 #   FAKE_NOREPORT=1  answers a package with a tool call written as text, and reports when asked again
 #                    (after one more commit with FAKE_COMMIT=3)
@@ -63,6 +65,11 @@ while IFS= read -r line; do
       fi ;;
     *"Work phase. Package #"*)
       branch="$(printf '%s' "$line" | sed -n 's/.*on the branch `\([^`]*\)`.*/\1/p')"
+      if [ "${FAKE_COMMAND:-0}" = 1 ]; then
+        set -m
+        bash -c 'bash -c "for _ in \$(seq 100); do echo works; sleep 0.2; done" & wait' >> "$AGORA_HOME/command.log" &
+        wait; set +m
+      fi
       step() { git add -A; git -c user.name=fake -c user.email=fake@example.org commit -q --allow-empty -m "$1" 2>/dev/null; }
       if [ "${FAKE_COMMIT:-0}" = 3 ]; then
         git checkout -q -b "$branch" 2>/dev/null

@@ -19,17 +19,41 @@ use crate::state::{append_private, home, private_dir};
 
 const TURN_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
+/// Why a room and its sessions are stopped from outside.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Stop {
+    Panic,
+    /// The peer that opened the room is no longer a member.
+    Revoked,
+    /// The daemon ends: `agora stop`, a logout or a shutdown.
+    Daemon,
+}
+
+impl std::fmt::Display for Stop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Stop::Panic => "stopped by `agora panic`",
+            Stop::Revoked => "the peer that opened the room is no longer a member",
+            Stop::Daemon => "its daemon was stopped",
+        })
+    }
+}
+
+/// What a room and its sessions listen to: nothing until they are stopped.
+pub type Stopped = watch::Receiver<Option<Stop>>;
+
 /// Returns when the session is told to stop.
-async fn stopped(cancel: &mut watch::Receiver<bool>) {
-    if cancel.wait_for(|stop| *stop).await.is_err() {
+async fn stopped(cancel: &mut Stopped) -> Stop {
+    match cancel.wait_for(Option::is_some).await.map(|stop| *stop) {
+        Ok(Some(why)) => why,
         // Nobody can stop it any more: never return.
-        std::future::pending::<()>().await;
+        _ => std::future::pending().await,
     }
 }
 
 pub struct Session {
     child: Child,
-    cancel: watch::Receiver<bool>,
+    cancel: Stopped,
     /// Set once the process was killed; its output can no longer be trusted.
     dead: bool,
     stdin: ChildStdin,
@@ -161,16 +185,87 @@ fn claude_command(profile: &Profile) -> Result<Command> {
     Ok(cmd)
 }
 
+/// A process, its parent and its process group.
+#[cfg(unix)]
+type Process = (i32, i32, i32);
+
+/// The processes of this machine.
+#[cfg(unix)]
+fn processes() -> Vec<Process> {
+    // "4711 (a name) S 4710 4711 ...", where the name can hold anything.
+    let stat = |dir: std::fs::DirEntry| {
+        let stat = std::fs::read(dir.path().join("stat")).ok()?;
+        let stat = String::from_utf8_lossy(&stat).into_owned();
+        let mut rest = stat.rsplit_once(')')?.1.split_whitespace().skip(1).map(str::parse);
+        Some((dir.file_name().to_str()?.parse().ok()?, rest.next()?.ok()?, rest.next()?.ok()?))
+    };
+    let found: Vec<Process> = std::fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(stat).collect();
+    // A Mac has no /proc.
+    if found.is_empty() { processes_from_ps() } else { found }
+}
+
+#[cfg(unix)]
+fn processes_from_ps() -> Vec<Process> {
+    // Each with an `-o` of its own: on a Mac all that follows the first "=" is a header.
+    let ps = std::process::Command::new("ps").args(["-A", "-o", "pid=", "-o", "ppid=", "-o", "pgid="]).stdin(Stdio::null()).stderr(Stdio::null()).output();
+    let line = |l: &str| {
+        let mut numbers = l.split_whitespace().map(str::parse);
+        Some((numbers.next()?.ok()?, numbers.next()?.ok()?, numbers.next()?.ok()?))
+    };
+    ps.map(|out| String::from_utf8_lossy(&out.stdout).lines().filter_map(line).collect()).unwrap_or_default()
+}
+
+/// Ends the process `root`, which leads a process group, and all that came from
+/// it. Its group alone is not enough: Claude Code gives every command a group
+/// of its own. Not found is only what a command left running when it ended.
+#[cfg(unix)]
+fn end(root: i32) {
+    unsafe extern "C" {
+        fn kill(pid: i32, signal: i32) -> i32;
+    }
+    const SIGKILL: i32 = 9;
+    const SIGSTOP: i32 = if cfg!(target_os = "linux") { 19 } else { 17 };
+    // A negative number addresses a process group.
+    let send = |to: i32, signal: i32| _ = unsafe { kill(to, signal) };
+    let mut found = vec![root];
+    let mut groups = vec![root];
+    // Stopped before it is killed: a process that runs can start others, and
+    // the children of one that has ended belong to another parent.
+    send(root, SIGSTOP);
+    for _ in 0..20 {
+        let before = found.len();
+        let all = processes();
+        let mut next = 0;
+        while let Some(parent) = found.get(next).copied() {
+            next += 1;
+            for (pid, _, group) in all.iter().filter(|(pid, of, _)| *of == parent && *pid > 1) {
+                if !found.contains(pid) {
+                    send(*pid, SIGSTOP);
+                    found.push(*pid);
+                    if group == pid {
+                        groups.push(*pid);
+                    }
+                }
+            }
+        }
+        if found.len() == before {
+            break;
+        }
+    }
+    groups.iter().for_each(|group| send(-group, SIGKILL));
+    found.iter().for_each(|pid| send(*pid, SIGKILL));
+}
+
 impl Session {
     /// Starts a session on the harness profile `harness` (this machine's
     /// default if none) in `dir`, with the rights "talk", "read" or "full".
     /// `model` is the model the room asks for.
-    pub fn start(harness: Option<&str>, dir: &Path, me: &str, others: &str, rights: &str, model: Option<&str>, cancel: watch::Receiver<bool>) -> Result<Session> {
+    pub fn start(harness: Option<&str>, dir: &Path, me: &str, others: &str, rights: &str, model: Option<&str>, cancel: Stopped) -> Result<Session> {
         Self::open(harness, dir, me, others, rights, model, cancel, Stdio::null())
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn open(harness: Option<&str>, dir: &Path, me: &str, others: &str, rights: &str, model: Option<&str>, cancel: watch::Receiver<bool>, stderr: Stdio) -> Result<Session> {
+    fn open(harness: Option<&str>, dir: &Path, me: &str, others: &str, rights: &str, model: Option<&str>, cancel: Stopped, stderr: Stdio) -> Result<Session> {
         let (name, profile) = harness::resolve(harness)?;
         harness::allowed_in(&name, &profile, dir)?;
         // "lean" and "discuss" are the rights of a discussion whose work is
@@ -261,9 +356,8 @@ impl Session {
         Ok(session)
     }
 
-    fn spawn(mut cmd: Command, dir: &Path, cancel: watch::Receiver<bool>, stderr: Stdio) -> Result<Session> {
-        // Its own process group, so that stopping the session also stops the
-        // commands it is running.
+    fn spawn(mut cmd: Command, dir: &Path, cancel: Stopped, stderr: Stdio) -> Result<Session> {
+        // Its own process group, for what is still there when its parent has ended; see `end`.
         #[cfg(unix)]
         cmd.process_group(0);
         let mut child = cmd.current_dir(dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(stderr).kill_on_drop(true).spawn()?;
@@ -304,7 +398,7 @@ impl Session {
         enum End {
             Answer(Result<String>),
             TimedOut,
-            Stopped,
+            Stopped(Stop),
         }
         let end = {
             let answer = self.exchange(text);
@@ -314,7 +408,7 @@ impl Session {
                     Ok(r) => End::Answer(r),
                     Err(_) => End::TimedOut,
                 },
-                _ = stopped(&mut cancel) => End::Stopped,
+                why = stopped(&mut cancel) => End::Stopped(why),
             }
         };
         self.busy += started.elapsed();
@@ -324,9 +418,9 @@ impl Session {
                 self.kill();
                 bail!("the session did not answer within {} minutes", limit.as_secs() / 60)
             }
-            End::Stopped => {
+            End::Stopped(why) => {
                 self.kill();
-                bail!("stopped by `agora panic`")
+                bail!("{why}")
             }
         }
     }
@@ -353,8 +447,7 @@ impl Session {
     fn kill(&mut self) {
         #[cfg(unix)]
         if let Some(pid) = self.child.id() {
-            // A negative pid addresses the process group the session leads.
-            let _ = std::process::Command::new("kill").args(["-KILL", "--", &format!("-{pid}")]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+            end(pid as i32);
         }
         let _ = self.child.start_kill();
         self.dead = true;
@@ -740,9 +833,9 @@ If there is work to do, it starts when a message says so. Answer the last messag
 
 // ------------------------------------------------------------ measurements
 
-fn never() -> watch::Receiver<bool> {
+fn never() -> Stopped {
     // The sender is dropped, so the session can only end by itself.
-    watch::channel(false).1
+    watch::channel(None).1
 }
 
 /// Measures what one turn costs on this machine before anyone has said
@@ -831,6 +924,19 @@ mod tests {
             {"optionId": "yes", "kind": "allow_once", "name": "Reject"},
             {"optionId": "no", "kind": "reject_once", "name": "Allow"},
         ]})
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_process_is_found_with_its_parent_and_its_group() {
+        use std::os::unix::process::CommandExt;
+        let mut child = std::process::Command::new("sleep").arg("60").process_group(0).spawn().unwrap();
+        let (pid, me) = (child.id() as i32, std::process::id() as i32);
+        for all in [processes(), processes_from_ps()] {
+            assert!(all.contains(&(pid, me, pid)) && all.iter().any(|(pid, ..)| *pid == me), "{all:?}");
+        }
+        end(pid);
+        assert!(!child.wait().unwrap().success());
     }
 
     #[test]

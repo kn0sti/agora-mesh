@@ -14,7 +14,7 @@ use tokio::sync::{mpsc, watch};
 use crate::daemon::Shared;
 use crate::project::{self, Branch, Found, GIT_TIMEOUT, NewCommits, Worked};
 use crate::proto::{self, KINDS, Member, Msg, Participant};
-use crate::session::{Session, is_limit};
+use crate::session::{Session, Stop, Stopped, is_limit};
 use crate::state::{append_private, home, private_dir, write_private};
 use crate::text;
 
@@ -52,7 +52,7 @@ pub enum RoomEvent {
     Go(u64),
     /// A human ends a room that waits for them, or refuses what waits here.
     Cancel(u64),
-    Panic,
+    Stop(Stop),
 }
 
 /// What the human who opens a room chooses for its work phase.
@@ -93,10 +93,18 @@ pub struct RoomHandle {
     pub tx: mpsc::Sender<RoomEvent>,
     /// Only rooms opened on this machine report their state here.
     pub state: Option<watch::Receiver<RoomState>>,
-    /// Set to true to stop the room's sessions, also in the middle of a turn.
-    pub cancel: watch::Sender<bool>,
+    /// Stops the room's sessions, also in the middle of a turn.
+    pub cancel: watch::Sender<Option<Stop>>,
     /// For a room joined here: the peer that opened it.
     pub from: Option<String>,
+}
+
+impl RoomHandle {
+    pub fn stop(&self, why: Stop) {
+        // The signal stops a turn that is running; the event stops a room that is waiting.
+        let _ = self.cancel.send(Some(why));
+        let _ = self.tx.try_send(RoomEvent::Stop(why));
+    }
 }
 
 /// Kinds a discussion session writes itself, so it need not be told them again.
@@ -250,6 +258,27 @@ pub fn valid_room_id(id: &str) -> bool {
 
 pub fn room_dir(room_id: &str) -> PathBuf {
     home().join("rooms").join(room_id)
+}
+
+/// Gives a room that is over a result if it has none, for example because this
+/// machine left it early: `agora watch` and `agora wait` go by that file.
+pub fn close(room_id: &str, why: &str) {
+    let dir = room_dir(room_id);
+    let Ok(log) = std::fs::read_to_string(dir.join("log.md")) else { return };
+    if dir.join("result.md").exists() {
+        return;
+    }
+    if !log.contains("\n---\nClosed: ") {
+        append(&dir, "log.md", &format!("\n---\nClosed: {why}."));
+    }
+    let _ = write_private(&dir.join("result.md"), &format!("The room has no result here: {why}."));
+}
+
+/// Closes the rooms that a daemon left which was killed, or whose machine went down.
+pub fn close_left_rooms(name: &str) {
+    for room in std::fs::read_dir(home().join("rooms")).into_iter().flatten().flatten() {
+        close(&room.file_name().to_string_lossy(), &format!("the daemon of {name} ended before the room did"));
+    }
 }
 
 fn append(dir: &Path, file: &str, text: &str) {
@@ -533,7 +562,7 @@ struct Opener {
     started: std::time::Instant,
     /// Contributions and reports that arrived while our own session was busy.
     deferred: VecDeque<RoomEvent>,
-    cancel: watch::Receiver<bool>,
+    cancel: Stopped,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -579,7 +608,7 @@ pub async fn run_opener(
     project: Option<(String, PathBuf)>,
     rx: mpsc::Receiver<RoomEvent>,
     state: watch::Sender<RoomState>,
-    cancel: watch::Receiver<bool>,
+    cancel: Stopped,
 ) -> Result<String> {
     let started = std::time::Instant::now();
     let me = Participant { id: shared.me.clone(), name: shared.state.lock().unwrap().name.clone() };
@@ -680,7 +709,12 @@ pub async fn run_opener(
         Some((url, d)) => format!("{topic}\nProject: {url}. You are in its local clone at {}.", d.display()),
         None => topic.clone(),
     };
-    let outcome = room.run(&brief_topic).await;
+    // However the stop got through, the peers and the human are told of it in the same words.
+    let outcome = room.run(&brief_topic).await.map_err(|e| match *room.cancel.borrow() {
+        Some(Stop::Daemon) => anyhow!("the daemon of the machine that opened the room was stopped"),
+        Some(why) => anyhow!("room {why}"),
+        None => e,
+    });
     room.shared.works_on(&room.room_id, HashMap::new());
     let (reason, result) = match &outcome {
         Ok((reason, result)) => (reason.clone(), result.clone()),
@@ -1007,7 +1041,7 @@ The room is closed now and no work phase follows, because no split of work was a
                 }
                 let reply = match reply {
                     // Stopped by a human: the whole room ends.
-                    Err(e) if *self.cancel.borrow() => return Err(e),
+                    Err(e) if self.cancel.borrow().is_some() => return Err(e),
                     // Anything else that goes wrong blocks this package only; the other peers go on working.
                     reply => reply,
                 };
@@ -1331,7 +1365,7 @@ The room is closed now and no work phase follows, because no split of work was a
             match ev {
                 Some(RoomEvent::Remote(p, Msg::RoomJoin { .. })) => missing.retain(|m| *m != p),
                 Some(RoomEvent::Remote(p, Msg::RoomDecline { reason, .. })) if missing.contains(&p) => bail!("a peer declined the room: {reason}"),
-                Some(RoomEvent::Panic) => bail!("room stopped by `agora panic`"),
+                Some(RoomEvent::Stop(why)) => bail!("{why}"),
                 None => bail!("room stopped"),
                 _ => {}
             }
@@ -1479,7 +1513,7 @@ The room is closed now and no work phase follows, because no split of work was a
             RoomEvent::LinkUp(p) if self.joiners.iter().any(|j| j.id == p) => {
                 self.shared.send_to(&p, Msg::RoomPing { room_id: self.room_id.clone() });
             }
-            RoomEvent::Panic => bail!("room stopped by `agora panic`"),
+            RoomEvent::Stop(why) => bail!("{why}"),
             _ => {}
         }
         Ok(())
@@ -1537,6 +1571,9 @@ pub async fn run_ask(
 ) -> Result<String> {
     let to = peer.id.clone();
     let answer = ask_and_wait(&shared, &room_id, question, peer, project, mode, model, rx).await;
+    if let Err(e) = &answer {
+        close(&room_id, &e.to_string());
+    }
     // However it ended, nobody waits for an answer any more. A task that still
     // waits for a human over there must not start after this.
     let reason = if answer.is_ok() { "answered" } else { "nobody waits for the answer any more" };
@@ -1611,7 +1648,8 @@ async fn ask_and_wait(
                 write_private(&dir.join("closing.md"), &closing)?;
                 return Ok(closing);
             }
-            Some(RoomEvent::Panic) | None => bail!("stopped"),
+            Some(RoomEvent::Stop(why)) => bail!("{why}"),
+            None => bail!("stopped"),
             _ => {}
         }
     }
@@ -1673,7 +1711,8 @@ async fn task_may_start(shared: &Shared, invite: &Invite, rx: &mut mpsc::Receive
             Ok(Some(RoomEvent::Go(n))) if n == number => break None,
             Ok(Some(RoomEvent::Cancel(n))) if n == number => break Some(format!("a human on {my_name} refused the task")),
             Ok(Some(RoomEvent::Remote(p, Msg::RoomClose { .. }))) if p == invite.from => break Some("the peer that sent the task no longer waits for it".to_string()),
-            Ok(Some(RoomEvent::Panic)) | Ok(None) => break Some("stopped on the peer's machine".to_string()),
+            Ok(Some(RoomEvent::Stop(why))) => break Some(why.to_string()),
+            Ok(None) => break Some("stopped on the peer's machine".to_string()),
             // Its daemon may have restarted meanwhile. Then it knows nothing of this and answers with a RoomClose.
             Ok(Some(RoomEvent::LinkUp(p))) if p == invite.from => {
                 shared.send_to(&invite.from, Msg::Resend { room_id: room_id.clone(), from_seq: 1 });
@@ -1690,8 +1729,8 @@ async fn task_may_start(shared: &Shared, invite: &Invite, rx: &mut mpsc::Receive
     refusal.is_none()
 }
 
-/// Takes part in a room another peer opened.
-pub async fn run_joiner(shared: Arc<Shared>, mut invite: Invite, mut rx: mpsc::Receiver<RoomEvent>, cancel: watch::Receiver<bool>) -> Result<()> {
+/// Takes part in a room another peer opened. Returns why it ended.
+pub async fn run_joiner(shared: Arc<Shared>, mut invite: Invite, mut rx: mpsc::Receiver<RoomEvent>, cancel: Stopped) -> Result<String> {
     let started = std::time::Instant::now();
     let me = shared.me.clone();
     let my_name = shared.state.lock().unwrap().name.clone();
@@ -1699,22 +1738,29 @@ pub async fn run_joiner(shared: Arc<Shared>, mut invite: Invite, mut rx: mpsc::R
     private_dir(&dir)?;
     append(&dir, "log.md", &format!("# Room {}\n\nTopic: {}\n", invite.room_id, invite.topic));
     let others = invite.participants.iter().filter(|p| p.id != me).map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ");
-    // Where work from this peer waits for a human, everything else it asks for only reads.
-    let asks = shared.asks_before_work(&invite.from);
-    if invite.mode == Mode::Task && asks && !task_may_start(&shared, &invite, &mut rx, &my_name).await {
-        append(&dir, "log.md", "\n---\nClosed: the task was not started.");
-        return Ok(());
-    }
-    // What counts is what the peer may do now, not when it asked.
-    let Some(rights) = shared.rights_of(&invite.from) else {
-        append(&dir, "log.md", "\n---\nClosed: the peer that opened the room is no longer a member.");
-        return Ok(());
-    };
-    invite.rights = rights;
-    // Work in the local clone of the room's project if this machine has one.
-    let clone = match invite.project.clone() {
-        Some(url) => clone_of(&shared, url).await,
-        None => Found::Missing,
+    let mut has_go = false;
+    let (clone, asks) = loop {
+        if invite.mode == Mode::Task && !has_go && shared.asks_before_work(&invite.from) {
+            if !task_may_start(&shared, &invite, &mut rx, &my_name).await {
+                return Ok("the task was not started".into());
+            }
+            has_go = true;
+        }
+        // Work in the local clone of the room's project if this machine has one.
+        let clone = match invite.project.clone() {
+            Some(url) => clone_of(&shared, url).await,
+            None => Found::Missing,
+        };
+        // What counts is what the peer may do now, not when it asked: git can take a while to find the clone.
+        let Some(rights) = shared.rights_of(&invite.from) else {
+            return Ok(Stop::Revoked.to_string());
+        };
+        invite.rights = rights;
+        // Where work from this peer waits for a human, everything else it asks for only reads.
+        let asks = shared.asks_before_work(&invite.from);
+        if invite.mode != Mode::Task || has_go || !asks {
+            break (clone, asks);
+        }
     };
     let project_note = match (&invite.project, &clone) {
         (Some(url), Found::There(d)) => format!("\nProject: {url}. You are in its local clone at {}.", d.display()),
@@ -1782,7 +1828,7 @@ This answer needs no kind on the first line.{project_note}\n\nQuestion: {}",
         write_private(&dir.join("result.md"), &text)?;
         shared.send_to(&invite.from, Msg::Say { room_id: invite.room_id.clone(), kind, text, tokens: session.tokens(), extra_turns: 0, package: None, n: 1 });
         write_stats(&dir, &invite.room_id, &invite.topic, "answered", "answered", 1, &session, None, started.elapsed());
-        return Ok(());
+        return Ok("answered".into());
     }
 
     let mut news: Vec<Entry> = vec![];
@@ -1906,7 +1952,7 @@ This answer needs no kind on the first line.{project_note}\n\nQuestion: {}",
                     Err(e) if is_limit(&e) => ("LIMIT".to_string(), "usage limit reached".to_string()),
                     Err(e) => {
                         shared.send_to(&invite.from, Msg::RoomDecline { room_id: invite.room_id.clone(), reason: e.to_string() });
-                        break Err(e);
+                        break if cancel.borrow().is_some() { Ok(e.to_string()) } else { Err(e) };
                     }
                 };
                 criticized |= kind == "CRITIQUE";
@@ -1936,7 +1982,7 @@ This answer needs no kind on the first line.{project_note}\n\nQuestion: {}",
                 let told = if let Some((_, told)) = go {
                     told
                 } else {
-                    let waits = shared.asks_before_work(&invite.from);
+                    let mut waits = shared.asks_before_work(&invite.from);
                     let what = format!("package #{package} \"{}\" on branch {branch}", text::one_line(&title, 200));
                     if waits {
                         if let Some(h) = held.iter().find(|h| h.package == package) {
@@ -1950,9 +1996,11 @@ This answer needs no kind on the first line.{project_note}\n\nQuestion: {}",
                             continue;
                         }
                     }
+                    let state = taker_note(taken_from.is_some() && has_clone, &work_dir, &branch, note.as_deref()).await;
+                    // Asked again: git can have taken a while.
+                    waits |= shared.asks_before_work(&invite.from);
                     // A peer that joined late and has not spoken yet still needs to know what was said.
                     let before = if waits { catch_up.clone() } else { catch_up.take() };
-                    let state = taker_note(taken_from.is_some() && has_clone, &work_dir, &branch, note.as_deref()).await;
                     let told = Told { state, plan: plan.clone(), before };
                     if waits {
                         held.push_back(Held { package, what, title, branch, taken_from, note, minutes, told });
@@ -2002,6 +2050,11 @@ This answer needs no kind on the first line.{project_note}\n\nQuestion: {}",
                 if let Some(c) = worker.capacity {
                     shared.report_capacity(c);
                 }
+                // This machine goes away. It is no failure of the package, which another peer can take over.
+                if turn.is_err() && *cancel.borrow() == Some(Stop::Daemon) {
+                    shared.send_to(&invite.from, Msg::RoomDecline { room_id: invite.room_id.clone(), reason: Stop::Daemon.to_string() });
+                    break Ok(Stop::Daemon.to_string());
+                }
                 let (kind, text) = report(turn, &my_name, has_clone.then_some(work_dir.as_path()), &branch).await;
                 let m = say(&mut said, kind, text, used(&session, &work_session), 0, Some(package));
                 reports.insert(package, m.clone());
@@ -2038,9 +2091,10 @@ This answer needs no kind on the first line.{project_note}\n\nQuestion: {}",
                     shared.send_to(&invite.from, m);
                 }
             }
-            Some(RoomEvent::Panic) | None => {
-                shared.send_to(&invite.from, Msg::RoomDecline { room_id: invite.room_id.clone(), reason: "stopped on the peer's machine".into() });
-                break Ok("stopped".into());
+            stop @ (Some(RoomEvent::Stop(_)) | None) => {
+                let why = if let Some(RoomEvent::Stop(why)) = stop { why.to_string() } else { "stopped on the peer's machine".into() };
+                shared.send_to(&invite.from, Msg::RoomDecline { room_id: invite.room_id.clone(), reason: why.clone() });
+                break Ok(why);
             }
             _ => {}
         }
@@ -2053,7 +2107,7 @@ This answer needs no kind on the first line.{project_note}\n\nQuestion: {}",
     append(&dir, "log.md", &format!("\n---\nClosed: {reason}. This peer: {}.", session.stats()));
     let messages = std::fs::read_to_string(dir.join("log.md")).map(|l| l.lines().filter(|x| x.starts_with("[#")).count()).unwrap_or(0);
     write_stats(&dir, &invite.room_id, &invite.topic, "joined", &reason, messages, &session, None, started.elapsed());
-    outcome.map(|_| ())
+    outcome
 }
 
 #[cfg(all(test, unix))]
@@ -2080,7 +2134,7 @@ mod opener_tests {
         let (_, mut sent) = shared.link(&id(2));
         let (events, rx) = mpsc::channel(64);
         let (state, _states) = watch::channel(RoomState::Running);
-        let (_cancel, cancelled) = watch::channel(false);
+        let (_cancel, cancelled) = watch::channel(None);
         let work = WorkOptions { approve, minutes: 1, tokens: 0 };
         tokio::spawn(run_opener(shared.clone(), "cc33".into(), "Plan it".into(), vec![mac], 3, 1_000_000, false, None, None, work, None, rx, state, cancelled));
         let say = |kind: &str, text: &str, n: u32| {
@@ -2139,8 +2193,14 @@ This is incomplete. Compared as on origin, but the last report does not say that
             };
             assert_eq!(result.split_once("Checked on origin").map(|(_, note)| format!("Checked on origin{note}")).as_deref(), Some(expected.as_str()), "{own}, {kind}: {report}");
         }
-        let home = Home::new().with_fake_sessions_that("FAKE_SPLIT = \"1\"");
-        assert!(!a_work_phase(&home, "PANIC", "").await.contains("Checked on origin"));
+    }
+
+    #[tokio::test]
+    async fn the_peers_are_told_why_the_room_was_stopped() {
+        for (kind, why) in [("PANIC", "room stopped by `agora panic`"), ("STOP", "the daemon of the machine that opened the room was stopped")] {
+            let home = Home::new().with_fake_sessions_that("FAKE_SPLIT = \"1\"");
+            assert_eq!(a_work_phase(&home, kind, "").await, why);
+        }
     }
 
     /// A room in which peer 2 reports this on its package, or its work is stopped here. Returns the result.
@@ -2164,7 +2224,7 @@ This is incomplete. Compared as on origin, but the last report does not say that
         let (_, mut sent) = shared.link(&id(2));
         let (events, rx) = mpsc::channel(64);
         let (state, _states) = watch::channel(RoomState::Running);
-        let (cancel, cancelled) = watch::channel(false);
+        let (cancel, cancelled) = watch::channel(None);
         let work = WorkOptions { approve: false, minutes: 1, tokens: 0 };
         let project = Some(("example.org/shop".to_string(), clone));
         tokio::spawn(run_opener(shared.clone(), "cc33".into(), "Build it".into(), vec![mac], 3, 1_000_000, false, None, None, work, project, rx, state, cancelled));
@@ -2182,9 +2242,9 @@ This is incomplete. Compared as on origin, but the last report does not say that
                 Msg::Discuss { kind, .. } if kind == "SPLIT_WORK" => say("CONSENSUS", "Agreed.", None),
                 Msg::Work { package, .. } => {
                     assert!(shared.takes_progress("cc33", &id(2)));
-                    if kind == "PANIC" {
-                        cancel.send(true).unwrap();
-                        events.try_send(RoomEvent::Panic).unwrap();
+                    if let Some(why) = [("PANIC", Stop::Panic), ("STOP", Stop::Daemon)].iter().find(|(k, _)| *k == kind).map(|(_, why)| *why) {
+                        cancel.send(Some(why)).unwrap();
+                        events.try_send(RoomEvent::Stop(why)).unwrap();
                     } else if kind == "LEAVES" && package == 2 {
                         events.try_send(RoomEvent::Remote(id(2), Msg::RoomDecline { room_id: "cc33".into(), reason: "gone".into() })).unwrap();
                     } else {
@@ -2214,7 +2274,7 @@ mod joiner_tests {
         invite: Invite,
         events: mpsc::Sender<RoomEvent>,
         sent: mpsc::UnboundedReceiver<Msg>,
-        cancel: watch::Sender<bool>,
+        cancel: watch::Sender<Option<Stop>>,
     }
 
     impl Joined {
@@ -2240,7 +2300,7 @@ mod joiner_tests {
             let shared = Shared::for_test("Heimserver", key(1), vec![network(vec![opener])]).await;
             let (_, sent) = shared.link(&id(2));
             let (events, rx) = mpsc::channel(64);
-            let (cancel, cancelled) = watch::channel(false);
+            let (cancel, cancelled) = watch::channel(None);
             tokio::spawn(run_joiner(shared.clone(), invite.clone(), rx, cancelled));
             Joined { shared, invite, events, sent, cancel }
         }
@@ -2341,7 +2401,7 @@ mod joiner_tests {
             assert!(matches!(sent.recv().await, Some(Msg::RoomInvite { mode, .. }) if mode == "task"));
             events.send(RoomEvent::Remote(id(2), Msg::RoomJoin { room_id: "dd44".into() })).await.unwrap();
             let answer = Msg::Say { room_id: "dd44".into(), kind: "ANSWER".into(), text: "DONE".into(), tokens: 0, extra_turns: 0, package: None, n: 1 };
-            events.send(if how == "panic" { RoomEvent::Panic } else { RoomEvent::Remote(id(2), answer) }).await.unwrap();
+            events.send(if how == "panic" { RoomEvent::Stop(Stop::Panic) } else { RoomEvent::Remote(id(2), answer) }).await.unwrap();
             assert_eq!(asking.await.unwrap().is_ok(), how == "answer");
             let Some(Msg::RoomClose { room_id, reason, .. }) = sent.recv().await else { panic!("{how}: the peer is told") };
             assert_eq!((room_id.as_str(), reason.as_str()), ("dd44", if how == "answer" { "answered" } else { "nobody waits for the answer any more" }));
@@ -2556,7 +2616,7 @@ mod joiner_tests {
             if let Msg::Say { kind, text, n, package, .. } = tokio::time::timeout(Duration::from_secs(20), room.sent.recv()).await.unwrap().unwrap() {
                 said.push((kind, text, n, package));
                 if stopped {
-                    room.cancel.send(true).unwrap();
+                    room.cancel.send(Some(Stop::Panic)).unwrap();
                 }
             }
         }
@@ -2584,14 +2644,65 @@ mod joiner_tests {
         clone
     }
 
+    /// Git waits in this clone, at a pipe that nobody writes into, until what this returns is called.
+    fn git_waits_in(clone: &Path) -> impl FnOnce() + use<> {
+        let pipe = clone.join(".git/HEAD");
+        let head = std::fs::read(&pipe).unwrap();
+        std::fs::remove_file(&pipe).unwrap();
+        assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+        move || {
+            let mut writer = std::fs::File::options().write(true).open(&pipe).unwrap();
+            std::fs::remove_file(&pipe).unwrap();
+            std::fs::write(&pipe, &head).unwrap();
+            std::io::Write::write_all(&mut writer, &head).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_limit_set_while_git_looks_for_the_clone_counts() {
+        for ask in [false, true] {
+            let home = Home::new().with_fake_sessions();
+            let clone = clone_of_shop(&home, "clone");
+            let go_on = git_waits_in(&clone);
+            let mut room = Joined::new("full", |i, _| (i.mode, i.project) = (Mode::Task, Some("example.org/shop".into()))).await;
+            // The room's task has not run yet: it starts with the next `await`.
+            room.shared.state.lock().unwrap().projects.push(clone.to_string_lossy().into());
+            assert!(tokio::time::timeout(Duration::from_millis(300), room.sent.recv()).await.is_err());
+            {
+                let mac = &mut room.shared.state.lock().unwrap().networks[0].peers[0];
+                (mac.ask, mac.rights) = (ask, if ask { "full" } else { "read" }.into());
+            }
+            go_on();
+            assert_eq!(room.next().await.0, "JOINED");
+            if ask {
+                let (number, ..) = room.waits().await;
+                assert_eq!(home.read("fake-args.log"), "");
+                room.events.send(RoomEvent::Go(number)).await.unwrap();
+                assert_eq!(room.next().await.0, "JOINED");
+            }
+            assert_eq!(room.next().await.0, "ANSWER");
+            let args = home.read("fake-args.log");
+            assert!(args.lines().count() == 1 && args.contains(if ask { "--permission-mode auto" } else { "--tools Read,Grep,Glob" }), "{args}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_package_is_left_to_the_others_when_the_daemon_ends() {
+        let _home = Home::new().with_fake_sessions_that("FAKE_DELAY = \"20\"");
+        let mut room = Joined::new("full", |_, _| {}).await;
+        assert_eq!(room.next().await.0, "JOINED");
+        room.work(1, "backend", "agora/0a1b2c3d/heimserver").await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        room.cancel.send(Some(Stop::Daemon)).unwrap();
+        // Not blocked: the opener would then leave the package where it is.
+        assert_eq!(room.next().await, ("DECLINED".to_string(), "its daemon was stopped".to_string()));
+    }
+
     #[tokio::test]
     async fn looking_for_the_clone_does_not_hold_up_the_daemon() {
         let home = Home::new().with_fake_sessions();
         let clone = clone_of_shop(&home, "clone");
-        // Git waits at a pipe that nobody writes into.
-        let (head, pipe) = (std::fs::read(clone.join(".git/HEAD")).unwrap(), clone.join(".git/HEAD"));
-        std::fs::remove_file(&pipe).unwrap();
-        assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+        let go_on = git_waits_in(&clone);
         let started = Instant::now();
         let mut room = Joined::new("full", |i, _| i.project = Some("example.org/shop".into())).await;
         // The room's task has not run yet: it starts with the next `await`.
@@ -2600,11 +2711,7 @@ mod joiner_tests {
         assert!(tokio::time::timeout(Duration::from_millis(500), room.sent.recv()).await.is_err());
         assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
         // Now git gets its answer, and the room its clone.
-        let mut writer = std::fs::File::options().write(true).open(&pipe).unwrap();
-        std::fs::remove_file(&pipe).unwrap();
-        std::fs::write(&pipe, &head).unwrap();
-        std::io::Write::write_all(&mut writer, &head).unwrap();
-        drop(writer);
+        go_on();
         assert_eq!(room.next().await.0, "JOINED");
         room.work(1, "backend", "agora/0a1b2c3d/heimserver").await;
         let (_, report) = room.next().await;

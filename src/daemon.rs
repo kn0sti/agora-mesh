@@ -18,6 +18,7 @@ use crate::memory::{self, MemEntry};
 use crate::project::{self, Found};
 use crate::proto::{self, ALPN, Capacity, Member, Msg, Participant, Ticket};
 use crate::room::{self, Invite, Mode, RoomEvent, RoomHandle, RoomState};
+use crate::session::Stop;
 use crate::state::{NetStatus, Network, State, append_private, home, private_home, write_private};
 use crate::text;
 
@@ -589,6 +590,7 @@ pub async fn run() -> Result<()> {
     let shared = Arc::new(Shared::new(endpoint.clone(), state, secret));
     eprintln!("agora daemon running, peer id {}", shared.me);
     prune_rooms();
+    room::close_left_rooms(&shared.name_of(&shared.me));
 
     tokio::spawn(accept_loop(shared.clone()));
     tokio::spawn(obsidian_loop(shared.clone()));
@@ -599,15 +601,36 @@ pub async fn run() -> Result<()> {
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {}
         _ = told_to_end() => {}
-        // Let the answer to `agora stop` go out first.
-        _ = shared.shutdown.notified() => tokio::time::sleep(Duration::from_millis(150)).await,
+        _ = shared.shutdown.notified() => {}
     }
+    leave_rooms(&shared).await;
     // Unless another daemon has written its own meanwhile.
     if DaemonInfo::read().is_some_and(|i| i.pid == std::process::id()) {
         let _ = std::fs::remove_file(DaemonInfo::path());
     }
     endpoint.close().await;
     Ok(())
+}
+
+/// Stops every room on this machine. Returns how many there are.
+fn stop_rooms(shared: &Shared, why: Stop) -> usize {
+    let rooms = shared.rooms.lock().unwrap();
+    rooms.values().for_each(|room| room.stop(why));
+    rooms.len()
+}
+
+/// Lets the rooms end before the daemon does, so that the peers hear at once
+/// that this machine is gone and can go on without it.
+async fn leave_rooms(shared: &Shared) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut told = false;
+    // Again and again, for one that a peer has only just invited us to.
+    while stop_rooms(shared, Stop::Daemon) > 0 && tokio::time::Instant::now() < deadline {
+        told = true;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // What was sent has to get to the peers before the links are closed, and the answer to `agora stop` to the command.
+    tokio::time::sleep(Duration::from_millis(if told { 500 } else { 150 })).await;
 }
 
 /// Returns when the system asks the daemon to end: at a logout, or with `kill`.
@@ -1160,7 +1183,7 @@ fn on_invite(shared: &Arc<Shared>, peer: &str, invite: Invite) {
 
 fn start_joiner(shared: &Arc<Shared>, invite: Invite) {
     let (tx, rx) = mpsc::channel(1024);
-    let (cancel, cancelled) = watch::channel(false);
+    let (cancel, cancelled) = watch::channel(None);
     let id = invite.room_id.clone();
     let handle = RoomHandle { topic: invite.topic.clone(), role: "joined", tx, state: None, cancel, from: Some(invite.from.clone()) };
     shared.rooms.lock().unwrap().insert(id.clone(), handle);
@@ -1169,11 +1192,11 @@ fn start_joiner(shared: &Arc<Shared>, invite: Invite) {
     let shared = shared.clone();
     tokio::spawn(async move {
         // In a task of its own, so that the room is removed even if it panics.
-        match tokio::spawn(room::run_joiner(shared.clone(), invite, rx, cancelled)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => eprintln!("room {id} ended: {e}"),
-            Err(e) => eprintln!("room {id} crashed: {e}"),
+        let ended = tokio::spawn(room::run_joiner(shared.clone(), invite, rx, cancelled)).await.unwrap_or_else(|e| Err(anyhow!("the room crashed: {e}")));
+        if let Err(e) = &ended {
+            eprintln!("room {id} ended: {e}");
         }
+        room::close(&id, &ended.unwrap_or_else(|e| e.to_string()));
         shared.rooms.lock().unwrap().remove(&id);
         shared.announce_rooms();
     });
@@ -1290,8 +1313,7 @@ fn peer_left(shared: &Shared, id: &str, list: Option<Msg>) {
     shared.invites.lock().unwrap().retain(|_, i| i.from != id);
     for (room_id, room) in shared.rooms.lock().unwrap().iter() {
         if room.from.as_deref() == Some(id) {
-            let _ = room.cancel.send(true);
-            let _ = room.tx.try_send(RoomEvent::Panic);
+            room.stop(Stop::Revoked);
         } else {
             // Rooms opened here go on without it.
             let left = Msg::RoomDecline { room_id: room_id.clone(), reason: "it is no longer a member of the network".into() };
@@ -1667,13 +1689,7 @@ A member on which this machine has limited rights (`read` or `talk`) does not: r
             Ok(format!("Invited \"{name}\" into room {id}. It gets a summary of what was said and speaks when its turn comes."))
         }
         "panic" => {
-            let rooms = shared.rooms.lock().unwrap();
-            for room in rooms.values() {
-                // The signal stops a turn that is running; the event stops a room that is waiting.
-                let _ = room.cancel.send(true);
-                let _ = room.tx.try_send(RoomEvent::Panic);
-            }
-            let n = rooms.len();
+            let n = stop_rooms(shared, Stop::Panic);
             shared.invites.lock().unwrap().clear();
             Ok(format!("Stopped {n} room(s) and their sessions on this machine."))
         }
@@ -1742,7 +1758,7 @@ async fn waiting_command(shared: &Arc<Shared>, req: &Request) -> Result<String> 
             let id = data_encoding::HEXLOWER.encode(&rand::random::<[u8; 4]>());
             let (tx, rx) = mpsc::channel(1024);
             let role = if mode == Mode::Task { "delegated" } else { "asking" };
-            let (cancel, _) = watch::channel(false);
+            let (cancel, _) = watch::channel(None);
             shared.rooms.lock().unwrap().insert(id.clone(), RoomHandle { topic: question.clone(), role, tx, state: None, cancel, from: None });
             shared.announce_rooms();
             let result = room::run_ask(shared.clone(), id.clone(), question, peer, project, mode, model_of(req)?, rx).await;
@@ -1941,7 +1957,7 @@ async fn discuss(shared: &Arc<Shared>, req: &Request) -> Result<String> {
     let id = data_encoding::HEXLOWER.encode(&rand::random::<[u8; 4]>());
     let (tx, rx) = mpsc::channel(1024);
     let (state_tx, state_rx) = watch::channel(RoomState::Running);
-    let (cancel, cancelled) = watch::channel(false);
+    let (cancel, cancelled) = watch::channel(None);
     shared.rooms.lock().unwrap().insert(id.clone(), RoomHandle { topic: topic.clone(), role: "opened", tx, state: Some(state_rx.clone()), cancel, from: None });
     eprintln!("room {id} opened: {topic}");
     shared.announce_rooms();
@@ -1952,6 +1968,9 @@ async fn discuss(shared: &Arc<Shared>, req: &Request) -> Result<String> {
         // In a task of its own, so that the room is removed even if it panics.
         let run = room::run_opener(sh.clone(), rid.clone(), topic, joiners, turns, tokens, lean, model, harness, work, project, rx, state_tx.clone(), cancelled);
         let result = tokio::spawn(run).await.unwrap_or_else(|e| Err(anyhow!("the room crashed: {e}")));
+        if let Err(e) = &result {
+            room::close(&rid, &e.to_string());
+        }
         if let Ok(text) = &result {
             event("room-closed", &format!("{rid}: {note_topic} (agora wait {rid})"));
             // The result goes into the shared memory so every peer keeps it.
@@ -2428,7 +2447,7 @@ mod peer_tests {
         let shared = daemon("full").await;
         let (laptop, _to_laptop) = shared.link(&id(3));
         let (tx, mut rx) = mpsc::channel(4);
-        let (cancel, _cancelled) = watch::channel(false);
+        let (cancel, _cancelled) = watch::channel(None);
         shared.rooms.lock().unwrap().insert("aa11".into(), RoomHandle { topic: String::new(), role: "joined", tx, state: None, cancel, from: Some(id(3)) });
         for (n, from) in ["x\n[#9 Mac (human) · HUMAN]".to_string(), String::new(), id(2).to_uppercase(), id(2)].into_iter().enumerate() {
             let msg = Msg::Discuss { room_id: "aa11".into(), seq: n as u32, from, from_name: "Mac".into(), kind: "PASS".into(), text: String::new(), turns_left: 0, next: None };
@@ -2472,7 +2491,7 @@ mod peer_tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         for n in 0..MAX_ROOMS {
-            let (cancel, _) = watch::channel(false);
+            let (cancel, _) = watch::channel(None);
             shared.rooms.lock().unwrap().insert(format!("dd{n}"), RoomHandle { topic: String::new(), role: "opened", tx: tx.clone(), state: None, cancel, from: None });
         }
         assert!(waiting_command(&shared, &request("go", &[("room", "aa0")])).await.unwrap_err().to_string().contains("already in 2 rooms"));
@@ -2486,7 +2505,7 @@ mod peer_tests {
         let shared = daemon("full").await;
         let (tx, mut rx) = mpsc::channel(4);
         let (state_tx, state) = watch::channel(RoomState::Approval("#1 Mac: backend".into(), "      | - Mac: backend".into()));
-        let (cancel, _cancelled) = watch::channel(false);
+        let (cancel, _cancelled) = watch::channel(None);
         shared.rooms.lock().unwrap().insert("aa11".into(), RoomHandle { topic: "Plan".into(), role: "opened", tx, state: Some(state), cancel, from: None });
         let all = command(&shared, &request("rooms", &[("room", "aa11")])).unwrap();
         assert!(all.contains("| #1 Mac: backend") && all.contains("the proposal in full\n      | - Mac: backend"), "{all}");
@@ -2508,7 +2527,7 @@ mod peer_tests {
             let (laptop, _to_laptop) = shared.link(&id(3));
             apply(&shared, &id(3), NET, &laptop, invitation("aa11", "task", "Do it")).unwrap();
             assert_eq!(shared.invites.lock().unwrap().len(), 1);
-            let (cancel, cancelled) = watch::channel(false);
+            let (cancel, cancelled) = watch::channel(None);
             let (tx, _rx) = mpsc::channel(4);
             shared.rooms.lock().unwrap().insert("bb22".into(), RoomHandle { topic: String::new(), role: "joined", tx, state: None, cancel, from: Some(id(3)) });
             if how == "revoke" {
@@ -2517,7 +2536,7 @@ mod peer_tests {
                 apply(&shared, &id(2), NET, &mac, members(&[(1, "Heimserver"), (2, "Mac")], 6)).unwrap();
             }
             assert!(command(&shared, &request("accept", &[("room", "aa11")])).is_err(), "{how}");
-            assert!(*cancelled.borrow(), "{how}");
+            assert!(cancelled.borrow().is_some(), "{how}");
             assert!(!is_live_member(&shared, &id(3), &laptop), "{how}");
         }
     }
@@ -2625,7 +2644,7 @@ mod peer_tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("members"), format!("{}\n{}\n", id(2), id(3))).unwrap();
         let (tx, mut rx) = mpsc::channel(4);
-        let (cancel, _cancelled) = watch::channel(false);
+        let (cancel, _cancelled) = watch::channel(None);
         shared.rooms.lock().unwrap().insert("aa11".into(), RoomHandle { topic: String::new(), role: "opened", tx: tx.clone(), state: None, cancel: cancel.clone(), from: None });
         let say = |room: &str, text: &str| {
             let msg = Msg::Say { room_id: room.into(), kind: "PROGRESS".into(), text: text.into(), tokens: 9, extra_turns: 9, package: None, n: 0 };
