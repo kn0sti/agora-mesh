@@ -12,7 +12,7 @@ use anyhow::{Result, anyhow, bail};
 use tokio::sync::{mpsc, watch};
 
 use crate::daemon::Shared;
-use crate::project::{self, Branch, GIT_TIMEOUT, NewCommits, Worked};
+use crate::project::{self, Branch, Found, GIT_TIMEOUT, NewCommits, Worked};
 use crate::proto::{self, KINDS, Member, Msg, Participant};
 use crate::session::{Session, is_limit};
 use crate::state::{append_private, home, private_dir, write_private};
@@ -288,6 +288,13 @@ async fn ask_git<T: Send + 'static>(ask: impl FnOnce(Instant) -> T + Send + 'sta
     (Instant::now() < until).then_some(answer)
 }
 
+/// The clone of a room's project on this machine. It is looked for apart from
+/// the daemon's other tasks as well: each clone may take git its time.
+async fn clone_of(shared: &Shared, url: String) -> Found<PathBuf> {
+    let projects = shared.state.lock().unwrap().projects.clone();
+    tokio::task::spawn_blocking(move || project::resolve(&projects, &url)).await.unwrap_or(Found::Unknown)
+}
+
 /// Looks for new commits while a session of this machine works on a package.
 struct Progress {
     package: u32,
@@ -370,7 +377,7 @@ fn order_text(title: &str, taken_from: Option<String>, note: Option<String>) -> 
 /// the first owner's machine reported, if it still could.
 async fn taker_note(fetch: bool, dir: &Path, branch: &Branch, reported: Option<&str>) -> Option<String> {
     let (dir, branch) = (dir.to_path_buf(), branch.clone());
-    let fetched = if fetch { tokio::task::spawn_blocking(move || project::origin_note(&dir, &branch)).await.ok() } else { None };
+    let fetched = if fetch { tokio::task::spawn_blocking(move || project::origin_note(&dir, &branch, GIT_TIMEOUT)).await.ok() } else { None };
     match (fetched, reported) {
         (Some(f), Some(r)) => Some(format!("{r} {f}")),
         (Some(f), None) => Some(f),
@@ -429,7 +436,7 @@ do that after every step that stands on its own, so that another peer can go on 
 End every commit message with a line `Next: <what is left of this package>`, or `Next: nothing` once it is finished."
         )
     } else {
-        "This machine has no clone of a shared repository for this room, so describe your result in the reply instead of committing.".to_string()
+        "This session has no clone of a shared repository to work in, so describe your result in the reply instead of committing.".to_string()
     };
     format!(
         "Work phase. Package #{package}: {title}\n{how}{takeover}\n\
@@ -1694,17 +1701,25 @@ pub async fn run_joiner(shared: Arc<Shared>, mut invite: Invite, mut rx: mpsc::R
     };
     invite.rights = rights;
     // Work in the local clone of the room's project if this machine has one.
-    let clone = invite.project.as_ref().and_then(|url| {
-        let projects = shared.state.lock().unwrap().projects.clone();
-        project::resolve(&projects, url)
-    });
-    let project_note = match (&invite.project, &clone) {
-        (Some(url), Some(d)) => format!("\nProject: {url}. You are in its local clone at {}.", d.display()),
-        (Some(url), None) => format!("\nProject: {url}. This machine has no registered clone of it, so you cannot look at its files; say so."),
-        _ => String::new(),
+    let clone = match invite.project.clone() {
+        Some(url) => clone_of(&shared, url).await,
+        None => Found::Missing,
     };
-    let has_clone = clone.is_some();
-    let work_dir = clone.unwrap_or_else(|| dir.clone());
+    let project_note = match (&invite.project, &clone) {
+        (Some(url), Found::There(d)) => format!("\nProject: {url}. You are in its local clone at {}.", d.display()),
+        (Some(url), Found::Missing) => format!("\nProject: {url}. This machine has no registered clone of it, so you cannot look at its files; say so."),
+        (Some(url), Found::Unknown) => {
+            append(&dir, "log.md", "Note: git could not read every clone registered here, and none of the others is of this project. `agora project list` shows which.\n");
+            format!(
+                "\nProject: {url}. Git could not read every clone registered on this machine, so it is not known whether one is of this project. You cannot look at its files; say so."
+            )
+        }
+        (None, _) => String::new(),
+    };
+    let (has_clone, work_dir) = match clone {
+        Found::There(d) => (true, d),
+        Found::Missing | Found::Unknown => (false, dir.clone()),
+    };
     let (discuss_rights, split) = invite.first_session(asks, crate::harness::reads_while_discussing(None));
     let mut session = match Session::start(None, &work_dir, &my_name, &others, discuss_rights, invite.model.as_deref(), cancel.clone()) {
         Ok(s) => {
@@ -2522,11 +2537,7 @@ mod joiner_tests {
     }
 
     async fn a_package_with_commits(home: &Home, stopped: bool) -> Vec<(String, String, u32, Option<u32>)> {
-        let clone = home.0.join("clone");
-        std::fs::create_dir(&clone).unwrap();
-        for args in [&["init", "-q"][..], &["remote", "add", "origin", "https://example.org/shop"]] {
-            assert!(std::process::Command::new("git").arg("-C").arg(&clone).args(args).status().unwrap().success());
-        }
+        let clone = clone_of_shop(home, "clone");
         let mut room = Joined::new("full", |i, _| i.project = Some("example.org/shop".into())).await;
         // The room's task has not run yet: it starts with the next `await`.
         room.shared.state.lock().unwrap().projects.push(clone.to_string_lossy().into());
@@ -2553,6 +2564,61 @@ mod joiner_tests {
         assert!(room.sent.try_recv().is_err());
         assert!(home.read(&format!("rooms/{ROOM}/log.md")).contains("\n[progress] Heimserver, package #1: First step for Zorvex\n"));
         said
+    }
+
+    /// A clone of the project in the test's directory.
+    fn clone_of_shop(home: &Home, name: &str) -> PathBuf {
+        let clone = home.0.join(name);
+        std::fs::create_dir(&clone).unwrap();
+        for args in [&["init", "-q"][..], &["remote", "add", "origin", "https://example.org/shop"]] {
+            assert!(std::process::Command::new("git").arg("-C").arg(&clone).args(args).status().unwrap().success());
+        }
+        clone
+    }
+
+    #[tokio::test]
+    async fn looking_for_the_clone_does_not_hold_up_the_daemon() {
+        let home = Home::new().with_fake_sessions();
+        let clone = clone_of_shop(&home, "clone");
+        // Git waits at a pipe that nobody writes into.
+        let (head, pipe) = (std::fs::read(clone.join(".git/HEAD")).unwrap(), clone.join(".git/HEAD"));
+        std::fs::remove_file(&pipe).unwrap();
+        assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+        let started = Instant::now();
+        let mut room = Joined::new("full", |i, _| i.project = Some("example.org/shop".into())).await;
+        // The room's task has not run yet: it starts with the next `await`.
+        room.shared.state.lock().unwrap().projects.push(clone.to_string_lossy().into());
+        // This test and the room share one thread, as tasks of the daemon can.
+        assert!(tokio::time::timeout(Duration::from_millis(500), room.sent.recv()).await.is_err());
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+        // Now git gets its answer, and the room its clone.
+        let mut writer = std::fs::File::options().write(true).open(&pipe).unwrap();
+        std::fs::remove_file(&pipe).unwrap();
+        std::fs::write(&pipe, &head).unwrap();
+        std::io::Write::write_all(&mut writer, &head).unwrap();
+        drop(writer);
+        assert_eq!(room.next().await.0, "JOINED");
+        room.work(1, "backend", "agora/0a1b2c3d/heimserver").await;
+        let (_, report) = room.next().await;
+        assert!(report.contains("cwd=clone"), "{report}");
+    }
+
+    #[tokio::test]
+    async fn a_session_is_told_when_nobody_knows_of_a_clone() {
+        for (damaged, says) in [(false, "This machine has no registered clone of it"), (true, "it is not known whether one is of this project")] {
+            let home = Home::new().with_fake_sessions();
+            let other = clone_of_shop(&home, "other");
+            if damaged {
+                std::fs::write(other.join(".git/HEAD"), "x").unwrap();
+            }
+            let mut room = Joined::new("full", |i, _| (i.mode, i.project) = (Mode::Ask, Some("example.org/elsewhere".into()))).await;
+            room.shared.state.lock().unwrap().projects.push(other.to_string_lossy().into());
+            assert_eq!(room.next().await.0, "JOINED");
+            assert_eq!(room.next().await.0, "ANSWER");
+            let told = home.read("fake-turns.log");
+            assert!(told.contains(says) && told.contains("no registered clone") != damaged, "{told}");
+            assert_eq!(home.read(&format!("rooms/{ROOM}/log.md")).contains("Note: git could not read every clone"), damaged);
+        }
     }
 
     #[tokio::test]

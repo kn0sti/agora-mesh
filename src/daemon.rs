@@ -15,7 +15,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use crate::control::{self, DaemonInfo, Request, Response};
 use crate::members;
 use crate::memory::{self, MemEntry};
-use crate::project;
+use crate::project::{self, Found};
 use crate::proto::{self, ALPN, Capacity, Member, Msg, Participant, Ticket};
 use crate::room::{self, Invite, Mode, RoomEvent, RoomHandle, RoomState};
 use crate::state::{NetStatus, Network, State, append_private, home, private_home, write_private};
@@ -1331,7 +1331,11 @@ async fn serve_control(shared: Arc<Shared>, stream: tokio::net::TcpStream, token
         Ok(req) => {
             // A command can wait here for as long as a room runs.
             drop(slot);
-            if ["discuss", "wait", "say", "go", "cancel", "ask", "delegate"].contains(&req.cmd.as_str()) { waiting_command(&shared, &req).await } else { command(&shared, &req) }
+            if ["discuss", "wait", "say", "go", "cancel", "ask", "delegate", "project"].contains(&req.cmd.as_str()) {
+                waiting_command(&shared, &req).await
+            } else {
+                command(&shared, &req)
+            }
         }
         Err(e) => Err(e),
     };
@@ -1620,40 +1624,6 @@ A member on which this machine has limited rights (`read` or `talk`) does not: r
             state.save()?;
             Ok(format!("Entries are mirrored to {path}/agora/<network>/, and notes you write or change there become entries on all peers."))
         }
-        "project" => {
-            let action = arg("action")?;
-            if action == "list" {
-                let state = shared.state.lock().unwrap();
-                if state.projects.is_empty() {
-                    return Ok("no projects registered".into());
-                }
-                return Ok(state
-                    .projects
-                    .iter()
-                    .map(|p| match project::locate(std::path::Path::new(p)) {
-                        Some((url, _)) => format!("{p}  ({url})"),
-                        None => format!("{p}  (no longer a git repository with an origin)"),
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n"));
-            }
-            let path = arg("path")?;
-            match action.as_str() {
-                "add" => {
-                    let (url, dir) = project::locate(std::path::Path::new(&path)).ok_or_else(|| anyhow!("{path} is not a git repository with an origin remote"))?;
-                    remember_project(shared, &dir.to_string_lossy())?;
-                    Ok(format!("Registered {} for project {url}.", dir.display()))
-                }
-                "remove" => {
-                    let mut state = shared.state.lock().unwrap();
-                    let before = state.projects.len();
-                    state.projects.retain(|p| *p != path && *p != path.trim_end_matches('/'));
-                    state.save()?;
-                    Ok(if state.projects.len() < before { format!("Removed {path}.") } else { format!("{path} was not registered.") })
-                }
-                other => bail!("unknown project action: {other}"),
-            }
-        }
         "rooms" => Ok(rooms(shared, req.args.get("room").map(String::as_str).filter(|r| !r.is_empty()))),
         "accept" => {
             let id = arg("room")?;
@@ -1760,7 +1730,7 @@ async fn waiting_command(shared: &Arc<Shared>, req: &Request) -> Result<String> 
                     },
                 }
             };
-            let project = project_of(shared, req)?;
+            let project = project_of(shared, req).await?;
             shared.sendable_project(&project)?;
             let id = data_encoding::HEXLOWER.encode(&rand::random::<[u8; 4]>());
             let (tx, rx) = mpsc::channel(1024);
@@ -1773,6 +1743,7 @@ async fn waiting_command(shared: &Arc<Shared>, req: &Request) -> Result<String> 
             shared.announce_rooms();
             result
         }
+        "project" => projects(shared, req).await,
         "wait" => {
             let id = arg("room")?;
             let state = shared.rooms.lock().unwrap().get(&id).and_then(|r| r.state.clone());
@@ -1949,11 +1920,11 @@ async fn discuss(shared: &Arc<Shared>, req: &Request) -> Result<String> {
         let state = shared.state.lock().unwrap();
         state.networks.iter().find(|n| n.peers.iter().any(|m| m.id == joiners[0].id)).map(|n| n.id.clone()).unwrap_or_default()
     };
+    let project = project_of(shared, req).await?;
+    shared.sendable_project(&project)?;
     if shared.working_rooms() >= MAX_ROOMS {
         bail!("already in {MAX_ROOMS} rooms");
     }
-    let project = project_of(shared, req)?;
-    shared.sendable_project(&project)?;
     {
         // Checked now, so that a wrong profile fails before anyone is invited.
         let (name, profile) = crate::harness::resolve(harness.as_deref())?;
@@ -2002,20 +1973,72 @@ fn model_of(req: &Request) -> Result<Option<String>> {
 
 /// The project a command is about: the git repository it was called in, unless
 /// `project` names another or says "none". The clone is registered on the way.
-fn project_of(shared: &Shared, req: &Request) -> Result<Option<(String, std::path::PathBuf)>> {
+async fn project_of(shared: &Shared, req: &Request) -> Result<Option<(String, std::path::PathBuf)>> {
     let wanted = req.args.get("project").cloned().unwrap_or_default();
     if wanted == "none" {
         return Ok(None);
     }
     let start = if wanted.is_empty() { req.args.get("cwd").cloned().unwrap_or_default() } else { wanted.clone() };
-    let found = project::locate(std::path::Path::new(&start));
-    if found.is_none() && !wanted.is_empty() {
-        bail!("{wanted} is not a git repository with an origin remote");
+    match locate(&start).await {
+        Found::There((url, dir)) => {
+            remember_project(shared, &dir.to_string_lossy())?;
+            Ok(Some((url, dir)))
+        }
+        Found::Missing if wanted.is_empty() => Ok(None),
+        Found::Missing => bail!("{wanted} is not a git repository with an origin remote"),
+        // Without a word the peers would work without the project, and its address would not be checked against the block list.
+        Found::Unknown => bail!("{}; `--project none` leaves the project out", unreadable(&start)),
     }
-    if let Some((_, dir)) = &found {
-        remember_project(shared, &dir.to_string_lossy())?;
+}
+
+/// Asks git what project a directory belongs to, apart from the daemon's other
+/// tasks: it can be on a drive that does not answer.
+async fn locate(start: &str) -> Found<(String, std::path::PathBuf)> {
+    let start = std::path::PathBuf::from(start);
+    tokio::task::spawn_blocking(move || project::locate(&start)).await.unwrap_or(Found::Unknown)
+}
+
+fn unreadable(path: &str) -> String {
+    format!("git could not read {path} or did not answer in time, so it is not known what project it belongs to")
+}
+
+/// `agora project`: the clones that sessions of this machine may be started in.
+async fn projects(shared: &Shared, req: &Request) -> Result<String> {
+    let arg = |k: &str| req.args.get(k).cloned().ok_or_else(|| anyhow!("missing argument: {k}"));
+    match arg("action")?.as_str() {
+        "list" => {
+            let projects = shared.state.lock().unwrap().projects.clone();
+            let mut lines = vec![];
+            for path in projects {
+                lines.push(match locate(&path).await {
+                    Found::There((url, _)) => format!("{path}  ({url})"),
+                    Found::Missing => format!("{path}  (no longer a git repository with an origin)"),
+                    Found::Unknown => format!("{path}  (git could not read it or did not answer in time)"),
+                });
+            }
+            Ok(if lines.is_empty() { "no projects registered".into() } else { lines.join("\n") })
+        }
+        "add" => {
+            let path = arg("path")?;
+            match locate(&path).await {
+                Found::There((url, dir)) => {
+                    remember_project(shared, &dir.to_string_lossy())?;
+                    Ok(format!("Registered {} for project {url}.", dir.display()))
+                }
+                Found::Missing => bail!("{path} is not a git repository with an origin remote"),
+                Found::Unknown => bail!("{}", unreadable(&path)),
+            }
+        }
+        "remove" => {
+            let path = arg("path")?;
+            let mut state = shared.state.lock().unwrap();
+            let before = state.projects.len();
+            state.projects.retain(|p| *p != path && *p != path.trim_end_matches('/'));
+            state.save()?;
+            Ok(if state.projects.len() < before { format!("Removed {path}.") } else { format!("{path} was not registered.") })
+        }
+        other => bail!("unknown project action: {other}"),
     }
-    Ok(found)
 }
 
 fn remember_project(shared: &Shared, dir: &str) -> Result<()> {
@@ -2219,6 +2242,39 @@ mod peer_tests {
 
     fn request(cmd: &str, args: &[(&str, &str)]) -> Request {
         Request { token: String::new(), cmd: cmd.into(), args: args.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect() }
+    }
+
+    #[tokio::test]
+    async fn a_project_that_git_cannot_read_is_not_left_out_without_a_word() {
+        let home = Home::new();
+        let shop = home.0.join("shop");
+        std::fs::create_dir(&shop).unwrap();
+        for args in [&["init", "-q"][..], &["remote", "add", "origin", "https://example.org/shop"]] {
+            assert!(std::process::Command::new("git").arg("-C").arg(&shop).args(args).status().unwrap().success());
+        }
+        let shared = daemon("full").await;
+        let (_, mut to_mac) = shared.link(&id(2));
+        let add = request("project", &[("action", "add"), ("path", &shop.to_string_lossy())]);
+        assert!(waiting_command(&shared, &add).await.unwrap().ends_with(" for project example.org/shop."));
+        // As git writes it, which can differ from the path that was given.
+        let here = shared.state.lock().unwrap().projects[0].clone();
+        let project = |action: &str| request("project", &[("action", action), ("path", &here)]);
+        assert_eq!(waiting_command(&shared, &project("list")).await.unwrap(), format!("{here}  (example.org/shop)"));
+        // The clone is damaged.
+        std::fs::write(shop.join(".git/HEAD"), "x").unwrap();
+        assert!(waiting_command(&shared, &project("list")).await.unwrap().ends_with("  (git could not read it or did not answer in time)"));
+        for (cmd, more) in [("ask", ("cwd", &*here)), ("delegate", ("project", &here)), ("discuss", ("cwd", &here))] {
+            let error =
+                waiting_command(&shared, &request(cmd, &[("question", "What?"), ("topic", "What?"), ("turns", "1"), ("tokens", "1000"), more])).await.unwrap_err().to_string();
+            assert!(error.contains("it is not known what project it belongs to; `--project none` leaves the project out"), "{cmd}: {error}");
+        }
+        assert!(to_mac.try_recv().is_err());
+        // It is gone.
+        std::fs::remove_dir_all(shop.join(".git")).unwrap();
+        assert!(waiting_command(&shared, &project("list")).await.unwrap().ends_with("  (no longer a git repository with an origin)"));
+        assert!(waiting_command(&shared, &project("add")).await.unwrap_err().to_string().ends_with("is not a git repository with an origin remote"));
+        assert!(waiting_command(&shared, &project("remove")).await.unwrap().starts_with("Removed "));
+        assert_eq!(waiting_command(&shared, &project("list")).await.unwrap(), "no projects registered");
     }
 
     fn members(entries: &[(u8, &str)], version: u64) -> Msg {

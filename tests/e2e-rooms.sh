@@ -134,7 +134,7 @@ check "its package is handed over, branch included" 'grep -A1 "Mac · HANDOVER" 
 check "the taker finishes both packages" '[ "$(grep -c "Mac · DONE" "$LOG8")" = 2 ] && grep -q "closed: work finished;" "$T/out8"'
 check "the peer at its limit says what it leaves behind: the last commit, not pushed, and what is not committed" 'grep -A2 "Heimserver · LIMIT" "$LOG8" | grep -q "Checked on Heimserver: .agora/$ROOM8/heimserver. is at [0-9a-f]* Half the work and not pushed: it exists on that machine only.*wip.txt"'
 check "the taker is told so with the package" 'grep -q "got-the-note" "$LOG8"'
-check "the taker also looks at origin itself, and finds nothing there" 'grep -q "nothing-to-fetch" "$LOG8"'
+check "the taker also asks origin itself, and is told that it could not be reached, not that nothing is there" 'grep -q "origin-not-reached" "$LOG8" && ! grep -q "nothing-to-fetch" "$LOG8"'
 check "the peer is shown at its limit afterwards" 'a status | grep -q "Heimserver.*at its usage limit"'
 
 # 8b. A peer that had nothing to add before a proposal was made has not
@@ -227,6 +227,11 @@ a status >/dev/null; export FAKE_LIMIT=1 FAKE_COMMIT=2; b status >/dev/null; uns
 LOG8I="$T/a/rooms/$(ls -t "$T/a/rooms" | head -1)/log.md"
 check "the peer at its limit had pushed, and says so" 'grep -A2 "Heimserver · LIMIT" "$LOG8I" | grep -q "Half the work and pushed"'
 check "the taker reads from origin what it can fetch and what was to come next" 'grep -q "got-what-is-on-origin" "$LOG8I" && grep -q "closed: work finished;" "$T/out8i"'
+a stop >/dev/null; b stop >/dev/null; sleep 1
+a status >/dev/null; export FAKE_LIMIT=1 FAKE_COMMIT=1; b status >/dev/null; unset FAKE_LIMIT FAKE_COMMIT; both_online
+(cd "$T/repo8iA" && a discuss "Build, keep it, stop" --with Heimserver --turns 3 > "$T/out8i2" 2>&1)
+LOG8I2="$T/a/rooms/$(ls -t "$T/a/rooms" | head -1)/log.md"
+check "an origin that answers and has no such branch is told as that" 'grep -q "nothing-to-fetch" "$LOG8I2" && ! grep -q "origin-not-reached" "$LOG8I2" && grep -q "closed: work finished;" "$T/out8i2"'
 
 # 8j. The first peer to answer a proposal is its critic, once.
 a stop >/dev/null; b stop >/dev/null; sleep 1
@@ -315,7 +320,7 @@ check "its room still closes with a result" 'grep -q "closed: work finished with
 if [ "$fail" = 0 ]; then
   echo "ALL PASSED"
 else
-  for f in out1 out2 out2b out3 out4 out4b out5 out6 out6b out7 out8 out8b out8c out8c2 out8c4 out8d2 out8e out8f out8g out8h out8i out8j out8k out8l out9 out10; do echo "--- $f"; cat "$T/$f" 2>/dev/null; done
+  for f in out1 out2 out2b out3 out4 out4b out5 out6 out6b out7 out8 out8b out8c out8c2 out8c4 out8d2 out8e out8f out8g out8h out8i out8i2 out8j out8k out8l out9 out10; do echo "--- $f"; cat "$T/$f" 2>/dev/null; done
   echo "--- daemon log a"; tail -15 "$T/a/daemon.log"
   echo "--- daemon log b"; tail -15 "$T/b/daemon.log"
   [ -n "${LOG8:-}" ] && { echo "--- room log 8"; cat "$LOG8"; }
