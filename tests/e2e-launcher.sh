@@ -10,8 +10,8 @@ T="$(mktemp -d)/it's a \\ test"
 mkdir -p "$T/plugin" "$T/releases"
 fail=0
 check() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; echo "     last output: $out"; fail=1; fi; }
-cleanup() { kill "$server" 2>/dev/null; rm -rf "$(dirname "$T")"; }
-server=; out=
+cleanup() { kill "$server" $busy 2>/dev/null; rm -rf "$(dirname "$T")"; }
+server=; busy=; out=
 trap cleanup EXIT
 unset AGORA_BIN CLAUDE_PLUGIN_ROOT
 
@@ -82,6 +82,30 @@ rm "$all/agora-5"
 published "a file is missing" "$URL/all" 1 "agora-5 is listed and not there"
 published "the list is too short" "$URL/good" 1 "lists 2 files instead of 7"
 published "there is no release" "$URL/nothing" 1 "it has no SHA256SUMS"
+# A server that fails once, with a page that says so, and then answers.
+cat >"$T/busy.py" <<'END'
+import http.server
+seen = set()
+class Busy(http.server.SimpleHTTPRequestHandler):
+    def do_GET(self):
+        if self.path in seen:
+            return super().do_GET()
+        seen.add(self.path)
+        page = b"<html>\nTry again later\n</html>\n"
+        self.send_response(503)
+        self.send_header("Content-Length", str(len(page)))
+        self.end_headers()
+        self.wfile.write(page)
+    def log_message(self, *args):
+        pass
+server = http.server.HTTPServer(("127.0.0.1", 0), Busy)
+print(server.server_port, flush=True)
+server.serve_forever()
+END
+echo 5 >"$all/agora-5"
+(cd "$T/releases" && exec python3 "$T/busy.py" >"$T/busy.port") & busy=$!
+for _ in $(seq 60); do [ -s "$T/busy.port" ] && break; sleep 0.5; done
+published "the server fails once" "http://127.0.0.1:$(cat "$T/busy.port")/all" 0 "Version $V is published with all 7 files"
 published "nobody answers, which is not the same" "$DEAD" 2 "Not known whether"
 
 if [ "$fail" = 0 ]; then echo "ALL PASSED"; else echo "SOME FAILED"; fi

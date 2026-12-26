@@ -15,7 +15,8 @@ missing() {
 }
 get() { # file, options of curl; prints what it gets
   local answer code nl=$'\n'
-  answer="$(curl -sL --retry 3 --max-time 60 -w '\n%{http_code}' "${@:2}" "$BASE/$1")"
+  # With -f the text of an error that curl tries again after does not get into the answer.
+  answer="$(curl -fsL --retry 3 --max-time 60 -w '\n%{http_code}' "${@:2}" "$BASE/$1")"
   code="${answer##*"$nl"}"
   case "$code" in
     200) printf '%s\n' "${answer%"$nl"*}" ;;
