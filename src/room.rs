@@ -12,7 +12,7 @@ use anyhow::{Result, anyhow, bail};
 use tokio::sync::{mpsc, watch};
 
 use crate::daemon::Shared;
-use crate::project::{self, Branch};
+use crate::project::{self, Branch, Worked};
 use crate::proto::{self, KINDS, Member, Msg, Participant};
 use crate::session::{Session, is_limit};
 use crate::state::{append_private, home, private_dir, write_private};
@@ -405,6 +405,8 @@ struct Opener {
     others: String,
     /// Text of the agreed SPLIT_WORK message.
     plan: String,
+    /// The branches of the work phase.
+    branches: Vec<Worked>,
     started: std::time::Instant,
     /// Contributions and reports that arrived while our own session was busy.
     deferred: VecDeque<RoomEvent>,
@@ -538,6 +540,7 @@ pub async fn run_opener(
         work_dir,
         others,
         plan: String::new(),
+        branches: vec![],
         started,
         deferred: VecDeque::new(),
         cancel,
@@ -721,7 +724,8 @@ and where relevant information can be found. This one message needs no kind on t
         let held = reason.starts_with("a human stopped") || reason.starts_with("nobody gave the go");
         let ask = if reason.starts_with("work") {
             "The work phase is over. Write the result for the human who asked: per package what was done and on which branch, what is blocked or left, and how to review and merge it. \
-A line that starts with \"Checked on\" was added by that machine's daemon from git; where it and a report or an earlier message disagree, go by that line. No kind on the first line."
+A line that starts with \"Checked on\" was added by that machine's daemon from git; where it and a report or an earlier message disagree, go by that line. \
+Below your text the daemon adds which files were changed on more than one branch, so say nothing about that. No kind on the first line."
         } else if held {
             "The room agreed on a split of the work, and the work was not started. Write the agreed plan for the human who asked: the packages, who would do which, and what was agreed about them. No kind on the first line."
         } else if reason == "consensus" {
@@ -735,7 +739,13 @@ A line that starts with \"Checked on\" was added by that machine's daemon from g
             Err(e) if is_limit(&e) => self.plain_overview(),
             Err(e) => return Err(e),
         };
-        Ok((reason, result))
+        if !self.has_project || self.branches.len() < 2 {
+            return Ok((reason, result));
+        }
+        let (dir, branches) = (self.work_dir.clone(), std::mem::take(&mut self.branches));
+        let note = tokio::task::spawn_blocking(move || project::overlap_note(&dir, &branches)).await;
+        let note = note.unwrap_or_else(|e| format!("The branches were not compared: {e}"));
+        Ok((reason, format!("{result}\n\n{note}")))
     }
 
     /// The last message of every peer, for when our own session cannot summarize.
@@ -833,6 +843,7 @@ A line that starts with \"Checked on\" was added by that machine's daemon from g
                     continue;
                 }
                 pkgs[i].state = PkgState::Running;
+                self.starts_on(&pkgs[i].branch, &owner);
                 if owner == self.me.id {
                     mine = Some(i);
                 } else {
@@ -912,6 +923,9 @@ A line that starts with \"Checked on\" was added by that machine's daemon from g
                 }
                 _ => {
                     pkgs[i].state = PkgState::Done;
+                    if let Some(w) = self.branches.iter_mut().find(|w| w.branch == pkgs[i].branch) {
+                        w.not_pushed = project::says_not_pushed(&text);
+                    }
                     self.publish(&owner, "DONE", &format!("{head}\n{text}"), None);
                 }
             }
@@ -919,6 +933,16 @@ A line that starts with \"Checked on\" was added by that machine's daemon from g
         self.session.timeout = TURN_TIMEOUT;
         let all_done = pkgs.iter().all(|p| p.state == PkgState::Done);
         Ok(if all_done { "work finished" } else { "work finished with open packages" }.to_string())
+    }
+
+    /// Notes that a peer starts to work on a branch.
+    fn starts_on(&mut self, branch: &Branch, peer: &str) {
+        let name = self.participant(peer).name;
+        match self.branches.iter_mut().find(|w| w.branch == *branch) {
+            Some(w) if w.peers.contains(&name) => {}
+            Some(w) => w.peers.push(name),
+            None => self.branches.push(Worked { branch: branch.clone(), peers: vec![name], not_pushed: false }),
+        }
     }
 
     /// Our own package. Where the discussion session cannot change files, a

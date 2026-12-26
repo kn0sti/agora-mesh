@@ -2,6 +2,12 @@
 
 Notes for versions before 0.6.2 are on the [releases page](https://github.com/kn0sti/agora-mesh/releases).
 
+## Unreleased
+
+### Added
+
+- **Files changed on more than one branch:** when a room closes after a work phase, the result names every file that was changed on more than one of the pushed branches, and by whom. If a branch is not on origin or could not be compared, the result says that the comparison is incomplete ([#32](https://github.com/kn0sti/agora-mesh/issues/32)).
+
 ## 0.6.2
 
 A security release, from a review of the whole code. **Update every machine**: what it protects holds on a machine once that machine runs it. 0.6.1 and 0.6.2 work together, so you can update one after the other. After the update run `agora stop` once: the old daemon goes on until then, and the new command says so. Then look at `agora status`: it lists every member and the rights it has on your machine. **Peers you revoked before the update are not remembered as revoked.** If a machine that was away has brought one back, revoke it again.

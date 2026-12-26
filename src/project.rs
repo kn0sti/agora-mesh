@@ -3,15 +3,19 @@
 //! A room names its project by the git remote URL. Each machine keeps a list of
 //! local clones and starts the room session in the one whose `origin` matches.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
+
+fn git_bytes(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    let out = Command::new("git").arg("-C").arg(dir).args(args).output().ok()?;
+    out.status.success().then_some(out.stdout)
+}
 
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git").arg("-C").arg(dir).args(args).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty())
+    let out = git_bytes(dir, args)?;
+    Some(String::from_utf8_lossy(&out).trim().to_string()).filter(|s| !s.is_empty())
 }
 
 /// The repository `start` lies in: normalized origin URL and top-level directory.
@@ -153,12 +157,20 @@ pub fn branch_facts(dir: &Path, branch: &Branch) -> BranchFacts {
     }
 }
 
+/// How `check_line` says that a machine has commits which origin has not.
+const NOT_PUSHED: &str = "and not pushed: it exists on that machine only";
+
+/// Whether the line git added to a report says so.
+pub fn says_not_pushed(report: &str) -> bool {
+    report.lines().rev().find(|l| l.starts_with("Checked on ")).is_some_and(|l| l.contains(NOT_PUSHED))
+}
+
 /// One line for a report that says its package is done.
 pub fn check_line(who: &str, branch: &Branch, f: &BranchFacts) -> String {
     let branch_part = match (&f.head, f.pushed) {
         (None, _) => format!("there is no branch `{branch}` in its clone, so nothing was committed for this package"),
         (Some(head), true) => format!("`{branch}` is at {head} and pushed"),
-        (Some(head), false) => format!("`{branch}` is at {head} and not pushed: it exists on that machine only"),
+        (Some(head), false) => format!("`{branch}` is at {head} {NOT_PUSHED}"),
     };
     let rest = match f.uncommitted.len() {
         0 => String::new(),
@@ -180,9 +192,13 @@ pub fn handover_note(who: &str, branch: &Branch, f: &BranchFacts) -> String {
     note
 }
 
-/// Fetches one branch from origin, giving up after 20 seconds and never asking for a password.
+/// How long the daemon waits for origin, however many branches it asks for.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Fetches one branch from origin, giving up at `until` and never asking for a password.
 /// Changes the remote-tracking ref of that branch and nothing else: no tags, no submodules.
-fn fetch(dir: &Path, branch: &Branch) {
+/// Returns whether origin has the branch and gave it.
+fn fetch(dir: &Path, branch: &Branch, until: Instant) -> bool {
     use std::process::Stdio;
     let child = Command::new("git")
         .arg("-C")
@@ -193,15 +209,17 @@ fn fetch(dir: &Path, branch: &Branch) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn();
-    let Ok(mut child) = child else { return };
-    for _ in 0..200 {
-        if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
-            return;
+    let Ok(mut child) = child else { return false };
+    while Instant::now() < until {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+            Err(_) => return false,
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
     }
     let _ = child.kill();
     let _ = child.wait();
+    false
 }
 
 /// The line of a commit message that says what its author meant to do next.
@@ -212,7 +230,7 @@ fn next_line(body: &str) -> Option<String> {
 /// What the taker of a package can fetch: the state of its branch on origin,
 /// read on the taker's machine, so it does not depend on the peer that stopped.
 pub fn origin_note(dir: &Path, branch: &Branch) -> String {
-    fetch(dir, branch);
+    fetch(dir, branch, Instant::now() + FETCH_TIMEOUT);
     let remote = branch.remote();
     if git(dir, &["rev-parse", "--verify", "--quiet", &remote]).is_none() {
         return format!("Fetched here: origin has no branch `{branch}`, so nothing of this package was pushed. Start it from the plan.");
@@ -223,6 +241,86 @@ pub fn origin_note(dir: &Path, branch: &Branch) -> String {
         None => String::new(),
     };
     format!("Fetched here: origin has `{branch}` with these last commits: {commits}.{next} Go on from that; whatever else the first owner did is not there.")
+}
+
+/// A branch of a work phase, as the opener knows it.
+#[derive(Clone)]
+pub struct Worked {
+    pub branch: Branch,
+    /// The peers that worked on it, in that order.
+    pub peers: Vec<String>,
+    /// By the last report, its owner has commits that are not on origin.
+    pub not_pushed: bool,
+}
+
+impl std::fmt::Display for Worked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.peers.first().map_or("", String::as_str))?;
+        if self.peers.len() > 1 { write!(f, " (taken over by {})", self.peers[1..].join(", ")) } else { Ok(()) }
+    }
+}
+
+/// How many files a result names. It says how many more there are.
+const MAX_OVERLAPS: usize = 20;
+
+/// The files `branch` has changed on origin since it parted from the other one.
+fn changed_files(dir: &Path, branch: &Branch, other: &Branch) -> Option<BTreeSet<Vec<u8>>> {
+    let (tip, other) = (branch.remote(), other.remote());
+    let main = git(dir, &["rev-parse", "--verify", "--quiet", "refs/remotes/origin/HEAD"]);
+    // If the other peer's clone was behind, what the main branch got meanwhile is not a change of this branch.
+    let base = git(dir, &["merge-base", &tip, &other, main.as_deref().unwrap_or(&other)])?;
+    // A renamed file counts under both names: a change to the old one by somebody else is in its way.
+    let names = git_bytes(dir, &["diff-tree", "-r", "-z", "--name-only", "--no-renames", &base, &tip, "--"])?;
+    Some(names.split(|b| *b == 0).filter(|n| !n.is_empty()).map(<[u8]>::to_vec).collect())
+}
+
+/// What the result of a work phase says about files that were changed on more
+/// than one branch. Only what is on origin can be compared; what is not there
+/// is named, so that nobody takes it for free of overlaps.
+pub fn overlap_note(dir: &Path, branches: &[Worked]) -> String {
+    let until = Instant::now() + FETCH_TIMEOUT;
+    let (there, mut missing): (Vec<_>, Vec<_>) = branches.iter().partition(|b| fetch(dir, &b.branch, until));
+    // Two at a time: with a third one that holds the work of the first, the first would seem to have changed nothing.
+    let mut changed: BTreeMap<Vec<u8>, BTreeSet<usize>> = BTreeMap::new();
+    let mut compared = false;
+    for (i, a) in there.iter().enumerate() {
+        for (j, b) in there.iter().enumerate().skip(i + 1) {
+            let (Some(by_a), Some(by_b)) = (changed_files(dir, &a.branch, &b.branch), changed_files(dir, &b.branch, &a.branch)) else {
+                missing.extend([*a, *b]);
+                continue;
+            };
+            compared = true;
+            for file in by_a.intersection(&by_b) {
+                changed.entry(file.clone()).or_default().extend([i, j]);
+            }
+        }
+    }
+    let mut note = match (compared, changed.len()) {
+        (false, _) => "Checked on origin: whether a file was changed on more than one branch is not known.".to_string(),
+        (_, 0) if missing.is_empty() => "Checked on origin: no file was changed on more than one branch.".to_string(),
+        (_, 0) => "Checked on origin: no file was changed on more than one of the branches that could be compared.".to_string(),
+        (_, 1) => "Checked on origin: 1 file was changed on more than one branch.".to_string(),
+        (_, n) => format!("Checked on origin: {n} files were changed on more than one branch."),
+    };
+    for (file, by) in changed.iter().take(MAX_OVERLAPS) {
+        // In quotes and with escapes, so that a name stays on its line and shows what is in it.
+        let name = String::from_utf8_lossy(file);
+        let cut = if name.chars().count() > 200 { " (name cut)" } else { "" };
+        let by: Vec<String> = by.iter().map(|i| there[*i].to_string()).collect();
+        note.push_str(&format!("\n- {:?}{cut}: {}", name.chars().take(200).collect::<String>(), by.join(", ")));
+    }
+    if changed.len() > MAX_OVERLAPS {
+        note.push_str(&format!("\n- and {} more", changed.len() - MAX_OVERLAPS));
+    }
+    let list = |branches: &[&Worked]| branches.iter().map(|b| format!("`{}` of {b}", b.branch)).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>().join(", ");
+    if !missing.is_empty() {
+        note.push_str(&format!("\nThis is incomplete. Not compared, because origin does not have it or this machine could not fetch or compare it: {}.", list(&missing)));
+    }
+    let partly: Vec<&Worked> = there.into_iter().filter(|b| b.not_pushed).collect();
+    if !partly.is_empty() {
+        note.push_str(&format!("\nThis is incomplete. Compared without the last commits, which were not pushed: {}.", list(&partly)));
+    }
+    note
 }
 
 #[cfg(test)]
@@ -245,10 +343,12 @@ mod branch_tests {
             BranchFacts { head: Some("abc1234 Add it".into()), pushed: false, uncommitted: vec![" M a.rs".into()], commits: vec!["abc1234 Add it".into(), "def5678 Start".into()] };
         let line = check_line("Mac", &branch, &local);
         assert!(line.contains("is at abc1234 Add it and not pushed") && line.contains("; 1 changed file in that clone is not committed."));
+        assert!(says_not_pushed(&format!("All done and pushed.\n{line}")) && !says_not_pushed("It is not pushed: it exists on that machine only"));
         let note = handover_note("Mac", &branch, &local);
         assert!(note.contains("Its last commits: abc1234 Add it; def5678 Start.") && note.contains("not available to anyone else:  M a.rs."));
         let pushed = BranchFacts { head: Some("abc1234 Add it".into()), pushed: true, uncommitted: vec![], commits: vec!["abc1234 Add it".into()] };
         assert_eq!(check_line("Mac", &branch, &pushed), "Checked on Mac: `agora/r/mac` is at abc1234 Add it and pushed.");
+        assert!(!says_not_pushed(&check_line("Mac", &branch, &pushed)));
     }
 
     #[test]
@@ -306,6 +406,91 @@ mod branch_tests {
         assert!(note.contains("Half the work") && note.contains("what was to come next: the second half"), "{note}");
         assert_eq!(git(&clone, &["for-each-ref", "--format=%(refname)"]).as_deref(), Some("refs/remotes/origin/agora/0a1b/mac"));
         assert!(origin_note(&clone, &Branch::of("0a1b", "Laptop")).contains("origin has no branch"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Commits in `dir` with these files written, or removed where there is no text.
+    fn commit(dir: &Path, message: &str, files: &[(&str, Option<&str>)]) {
+        for (name, content) in files {
+            match content {
+                Some(text) => std::fs::write(dir.join(name), text).unwrap(),
+                None => std::fs::remove_file(dir.join(name)).unwrap(),
+            }
+        }
+        git(dir, &["add", "-A"]);
+        git(dir, &["-c", "user.name=t", "-c", "user.email=t@example.org", "commit", "-q", "--allow-empty", "-m", message]);
+    }
+
+    /// The branch of a peer in the room, starting at `from`, with one commit.
+    fn work_of(origin: &Path, peer: &str, from: &str, files: &[(&str, Option<&str>)]) -> Worked {
+        let branch = Branch::of("0a1b", peer);
+        git(origin, &["checkout", "-q", "-B", &branch.to_string(), from]);
+        commit(origin, "Work", files);
+        Worked { branch, peers: vec![peer.to_string()], not_pushed: false }
+    }
+
+    #[test]
+    fn a_file_changed_on_two_branches_is_named() {
+        let (root, clone) = origin_and_clone("overlap");
+        let origin = root.join("origin");
+        let text = "one\ntwo\nthree\nfour\n";
+        git(&origin, &["checkout", "-q", "-B", "main"]);
+        commit(&origin, "Files", &[("Büro plan.txt", Some(text)), ("old.txt", Some(text)), ("gone.txt", Some(text)), ("main.txt", Some(text))]);
+        git(&origin, &["tag", "behind"]);
+        commit(&origin, "Main goes on", &[("main.txt", Some("changed on main"))]);
+        git(&clone, &["fetch", "-q", "origin", "main:refs/remotes/origin/main"]);
+        git(&clone, &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]);
+
+        let mut mac = work_of(&origin, "Mac", "main", &[("Büro plan.txt", Some("Mac")), ("new.txt", Some(text)), ("old.txt", None), ("gone.txt", None), ("mac.txt", Some("x"))]);
+        mac.peers.push("Desktop".into());
+        // This clone was behind: what main got meanwhile is no change of Mac's, so main.txt is in nobody's way.
+        let laptop = work_of(&origin, "Laptop", "behind", &[("Büro plan.txt", Some("L")), ("old.txt", Some("L")), ("gone.txt", Some("L")), ("main.txt", Some("L"))]);
+        // Goes on from Mac's branch, so it has Mac's changes too, and is in nobody's way but Laptop's.
+        let next = work_of(&origin, "Next", "agora/0a1b/mac", &[("next.txt", Some("x"))]);
+        let all = [mac.clone(), laptop.clone(), next.clone()];
+        let by = "Mac (taken over by Desktop), Laptop, Next";
+        assert_eq!(
+            overlap_note(&clone, &all),
+            format!("Checked on origin: 3 files were changed on more than one branch.\n- \"Büro plan.txt\": {by}\n- \"gone.txt\": {by}\n- \"old.txt\": {by}")
+        );
+        assert_eq!(overlap_note(&clone, &[mac.clone(), next.clone()]), "Checked on origin: no file was changed on more than one branch.");
+        // The report said that there is more on that machine than on origin.
+        let partly = Worked { not_pushed: true, ..next.clone() };
+        assert!(
+            overlap_note(&clone, &[mac.clone(), partly]).ends_with("\nThis is incomplete. Compared without the last commits, which were not pushed: `agora/0a1b/next` of Next.")
+        );
+
+        // A branch that is not on origin, also if this clone still knows it from before.
+        git(&origin, &["checkout", "-q", "--detach"]);
+        git(&origin, &["branch", "-q", "-D", &laptop.branch.to_string()]);
+        let missing = "This is incomplete. Not compared, because origin does not have it or this machine could not fetch or compare it: `agora/0a1b/laptop` of Laptop.";
+        assert_eq!(overlap_note(&clone, &all), format!("Checked on origin: no file was changed on more than one of the branches that could be compared.\n{missing}"));
+        let unknown = "Checked on origin: whether a file was changed on more than one branch is not known.\nThis is incomplete.";
+        assert_eq!(overlap_note(&clone, &all[..2]), format!("{unknown}{}", missing.strip_prefix("This is incomplete.").unwrap()));
+
+        // Branches without a common start.
+        git(&origin, &["checkout", "-q", "--orphan", "agora/0a1b/other"]);
+        commit(&origin, "From nothing", &[]);
+        let note = overlap_note(&clone, &[mac, Worked { branch: Branch::of("0a1b", "Other"), peers: vec!["Other".into()], not_pushed: false }]);
+        assert!(note.starts_with(unknown) && note.ends_with(": `agora/0a1b/mac` of Mac (taken over by Desktop), `agora/0a1b/other` of Other."), "{note}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_list_of_files_has_an_end_and_each_name_one_line() {
+        let (root, clone) = origin_and_clone("many");
+        let origin = root.join("origin");
+        let names: Vec<String> = (0..30).map(|n| format!("f{n:02}")).chain(["a\n- \"b\": Mac\u{1b}[2J".to_string(), "b".repeat(250)]).collect();
+        let files = |by: &'static str| names.iter().map(|n| (n.as_str(), Some(by))).collect::<Vec<_>>();
+        let branches = ["Mac", "Laptop"].map(|peer| work_of(&origin, peer, "other", &files(peer)));
+        let note = overlap_note(&clone, &branches);
+        let lines: Vec<&str> = note.lines().collect();
+        assert_eq!(lines.len(), MAX_OVERLAPS + 2, "{note}");
+        assert_eq!(lines[0], "Checked on origin: 32 files were changed on more than one branch.");
+        assert_eq!(lines[1], r#"- "a\n- \"b\": Mac\u{1b}[2J": Mac, Laptop"#);
+        assert!(lines[2].starts_with("- \"bbb") && lines[2].ends_with("b\" (name cut): Mac, Laptop") && lines[2].len() < 250, "{note}");
+        assert_eq!(lines[MAX_OVERLAPS + 1], "- and 12 more");
         let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -237,6 +237,25 @@ check "the first to answer a split is asked to pick holes in it" 'grep -A1 "Mac 
 check "it is asked once: the room then agrees and works" '[ "$(grep -c "Mac · CRITIQUE" "$LOG8J")" = 1 ] && grep -q "Mac · CONSENSUS" "$LOG8J" && grep -q "closed: work finished;" "$T/out8j"'
 restart
 
+# 8k. When a room closes after the work, the result names each file that was
+# changed on more than one branch.
+git init -q --bare "$T/origin8k.git"
+git clone -q "$T/origin8k.git" "$T/repo8kA" 2>/dev/null
+git -C "$T/repo8kA" -c user.name=t -c user.email=t@example.org commit -q --allow-empty -m start
+git -C "$T/repo8kA" push -q origin HEAD 2>/dev/null
+git clone -q "$T/origin8k.git" "$T/repo8kB" 2>/dev/null
+b project add "$T/repo8kB" >/dev/null
+a stop >/dev/null; b stop >/dev/null; sleep 1
+export FAKE_COMMIT=3; a status >/dev/null; b status >/dev/null; unset FAKE_COMMIT; both_online
+(cd "$T/repo8kA" && a discuss "Build in steps" --with Heimserver --turns 3 > "$T/out8k" 2>&1)
+ROOM8K="$(ls -t "$T/a/rooms" | head -1)"
+LOG8K="$T/a/rooms/$ROOM8K/log.md"
+check "the result names a file that was changed on both branches, and no other" 'grep -q "^WORKRESULT" "$T/out8k" && grep -A2 "^Checked on origin: 1 file was changed on more than one branch" "$T/out8k" | grep -q "^- \"shared notes.txt\": Mac, Heimserver$"'
+check "the other machine has the same result" 'wait_for 5 "grep -q \"shared notes.txt\" \"$T/b/rooms/$ROOM8K/result.md\""'
+check "a result says so when the branches could not be compared" 'grep -q "^Checked on origin: whether a file was changed on more than one branch is not known" "$T/out7" && grep -q "^This is incomplete.*agora/$ROOM7/heimserver. of Heimserver, .agora/$ROOM7/mac. of Mac" "$T/out7"'
+check "a room without a project says nothing about files" '! grep -q "Checked on origin" "$T/out8b"'
+restart
+
 # 9. A lean room discusses without tools and starts a second session for the
 # work. If that one cannot start, the package is blocked; the session without
 # tools does not do the work instead, and the room goes on for the others.
@@ -269,10 +288,11 @@ check "its room still closes with a result" 'grep -q "closed: work finished with
 if [ "$fail" = 0 ]; then
   echo "ALL PASSED"
 else
-  for f in out1 out2 out2b out3 out4 out4b out5 out6 out6b out7 out8 out8b out8c out8c2 out8c4 out8d2 out8e out8f out8g out8h out8i out8j out9 out10; do echo "--- $f"; cat "$T/$f" 2>/dev/null; done
+  for f in out1 out2 out2b out3 out4 out4b out5 out6 out6b out7 out8 out8b out8c out8c2 out8c4 out8d2 out8e out8f out8g out8h out8i out8j out8k out9 out10; do echo "--- $f"; cat "$T/$f" 2>/dev/null; done
   echo "--- daemon log a"; tail -15 "$T/a/daemon.log"
   echo "--- daemon log b"; tail -15 "$T/b/daemon.log"
   [ -n "${LOG8:-}" ] && { echo "--- room log 8"; cat "$LOG8"; }
   [ -n "${LOG8H:-}" ] && { echo "--- room log 8h"; cat "$LOG8H"; }
+  [ -n "${LOG8K:-}" ] && { echo "--- room log 8k"; cat "$LOG8K"; }
 fi
 exit "$fail"

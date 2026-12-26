@@ -51,6 +51,7 @@ When the user decides after planning that a peer should do the work, use `agora 
 - If a room tells you that you are a proposal's critic, do the looking before you answer: read the files the split touches and name the weakest point with `CRITIQUE`, or say `CONSENSUS` with what you checked. Do not agree to be done with it.
 - In the work phase, end every commit message with `Next: <what is left of this package>` (or `Next: nothing`) and push after each step: a peer that takes the package over reads exactly that from origin.
 - A report on a package ends with a line "Checked on <peer>: …" that the daemon adds from git. Go by that line, not by the report's own words, when you tell the user what is done: "not pushed" means the work exists on that machine only, "there is no branch" means nothing was committed.
+- The result of a work phase ends with "Checked on origin: …", which the daemon adds from git as well: the files that were changed on more than one branch. Name them to the user, because these need a look when the branches are merged. "This is incomplete" means that a branch could not be compared.
 
 ## What only the user decides
 

@@ -9,6 +9,7 @@
 #   FAKE_LIMIT=1     fails with a usage-limit error when asked to work on a package
 #   FAKE_COMMIT=1    commits a first step on the package's branch before anything else
 #   FAKE_COMMIT=2    the same, with a "Next:" line, and pushes it
+#   FAKE_COMMIT=3    commits step by step for three seconds, changes "shared notes.txt", and pushes
 #   FAKE_CRITIC=1    picks a hole whenever it is asked to be a proposal's critic
 #   FAKE_NOREPORT=1  answers a package with a tool call written as text, and reports when asked again
 #   FAKE_NOREPORT=2  the same, and does not report when asked again either
@@ -57,8 +58,15 @@ while IFS= read -r line; do
       else answer "DONE\\nDid the work once I was asked again."
       fi ;;
     *"Work phase. Package #"*)
-      if [ "${FAKE_COMMIT:-0}" != 0 ]; then
-        branch="$(printf '%s' "$line" | sed -n 's/.*on the branch `\([^`]*\)`.*/\1/p')"
+      branch="$(printf '%s' "$line" | sed -n 's/.*on the branch `\([^`]*\)`.*/\1/p')"
+      if [ "${FAKE_COMMIT:-0}" = 3 ]; then
+        git checkout -q -b "$branch" 2>/dev/null
+        step() { git add -A; git -c user.name=fake -c user.email=fake@example.org commit -q --allow-empty -m "$1" 2>/dev/null; }
+        echo "$branch" > "shared notes.txt"
+        step "First step for Zorvex"; sleep 1.5
+        step "Second step"; step "Third step"; sleep 1.5
+        step "Last step"; git push -q origin "$branch" 2>/dev/null
+      elif [ "${FAKE_COMMIT:-0}" != 0 ]; then
         git checkout -q -b "$branch" 2>/dev/null
         git -c user.name=fake -c user.email=fake@example.org commit -q --allow-empty -m "Half the work" -m "Next: the second half" 2>/dev/null
         echo "not finished" > wip.txt
