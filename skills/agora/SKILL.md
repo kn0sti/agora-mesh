@@ -37,7 +37,7 @@ When the user decides after planning that a peer should do the work, use `agora 
 - `agora discuss "<topic>" [--with a,b] [--turns N] [--lean] [--model <name>]` prints the result, or returns early with a question when the agents need a human.
 - If it returns "is paused", show the user the question, then answer with `agora say <room> "<answer>"` and get the result with `agora wait <room>`.
 - With `--approve` it returns "waits for your go" once the peers agreed on a split. Show the user the split as it is, package by package, and ask. Only when the user agrees, run `agora go <room>`; if they want something changed, `agora say <room> "<what to change>"`; if they want no work, `agora cancel <room>`. Then `agora wait <room>`. Use `--approve` whenever the user has not already agreed to the work being done.
-- `agora rooms` also shows a package or a task that waits on this machine for a go, and `agora rooms <room>` all that comes with it. Show the user what is there; that decision is the user's as well.
+- `agora rooms` also shows a package that waits on this machine for a go. That decision is the user's as well.
 - `agora invite <room> <peer>` brings another peer into a running room.
 - `agora rooms` lists running rooms; `agora watch <room>` follows one.
 - If the agents agree on a split, each does its package on its own branch `agora/<room>/<peer>`. Tell the user which branches to review and merge; do not merge them yourself unless asked.

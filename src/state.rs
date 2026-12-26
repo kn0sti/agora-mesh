@@ -28,31 +28,14 @@ pub struct Network {
     /// back a member that was revoked meanwhile.
     #[serde(default)]
     pub version: u64,
-    /// The highest count of a list that was not taken over as it was. The next
-    /// change made here counts on from it.
-    #[serde(default)]
-    pub seen: u64,
 }
 
-/// What this machine remembers of a peer that is no longer a member.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Former {
-    pub network: String,
-    /// With the settings it had here, which hold again if it comes back.
-    pub peer: Member,
-    /// Revoked on this machine: no member list brings it back.
-    pub revoked: bool,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct State {
     pub name: String,
     pub secret_key: String,
     #[serde(default)]
     pub networks: Vec<Network>,
-    /// Peers that were members, see members.rs.
-    #[serde(default)]
-    pub former: Vec<Former>,
     /// Local clones a room session may be started in, see project.rs.
     #[serde(default)]
     pub projects: Vec<String>,
@@ -69,56 +52,10 @@ pub struct State {
 
 /// Data directory. `AGORA_HOME` overrides it, which lets two daemons run on one machine.
 pub fn home() -> PathBuf {
-    #[cfg(test)]
-    if let Some(dir) = crate::testing::home() {
-        return dir;
-    }
     match std::env::var_os("AGORA_HOME") {
         Some(p) => PathBuf::from(p),
         None => dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(".agora"),
     }
-}
-
-/// Creates a directory, and those above it that are missing, for its owner only.
-pub fn private_dir(path: &std::path::Path) -> Result<()> {
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(path).with_context(|| format!("creating {}", path.display()))
-}
-
-/// Creates the data directory, and closes one that others can look into: an
-/// earlier version, or the plugin's launcher, made it like any other directory.
-pub fn private_home() -> Result<()> {
-    let dir = home();
-    private_dir(&dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&dir)?.permissions().mode();
-        if mode & 0o077 != 0
-            && let Err(e) = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
-        {
-            eprintln!("warning: other users of this machine may be able to read {}: {e}", dir.display());
-        }
-    }
-    Ok(())
-}
-
-/// Opens a file to add to it; a new one can be read by its owner only.
-pub fn append_private(path: &std::path::Path) -> std::io::Result<std::fs::File> {
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options.open(path)
 }
 
 /// Writes a file only its owner can read, from the first byte on.
@@ -152,7 +89,7 @@ impl State {
     }
 
     pub fn save(&self) -> Result<()> {
-        private_home()?;
+        std::fs::create_dir_all(home())?;
         let p = Self::path();
         let tmp = p.with_extension("json.tmp");
         write_private(&tmp, &serde_json::to_string_pretty(self)?)?;
@@ -166,25 +103,5 @@ impl State {
 
     pub fn network(&self, id: &str) -> Option<&Network> {
         self.networks.iter().find(|n| n.id == id)
-    }
-}
-
-#[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-    use crate::testing::Home;
-    use std::os::unix::fs::PermissionsExt;
-
-    #[test]
-    fn nobody_else_gets_into_the_data_directory() {
-        let home = Home::new();
-        std::fs::set_permissions(&home.0, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let mode = |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
-        State::default().save().unwrap();
-        assert_eq!((mode(&home.0), mode(&State::path())), (0o700, 0o600));
-        private_dir(&home.0.join("rooms/aa11")).unwrap();
-        assert_eq!((mode(&home.0.join("rooms")), mode(&home.0.join("rooms/aa11"))), (0o700, 0o700));
-        append_private(&home.0.join("events.log")).unwrap();
-        assert_eq!(mode(&home.0.join("events.log")), 0o600);
     }
 }

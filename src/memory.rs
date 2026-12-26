@@ -14,8 +14,7 @@ use iroh::{EndpointId, SecretKey, Signature};
 use serde::{Deserialize, Serialize};
 
 use crate::proto::valid_network_id;
-use crate::state::{home, private_dir, write_private};
-use crate::text;
+use crate::state::home;
 
 pub const IMPORTANCE: [&str; 3] = ["high", "normal", "low"];
 
@@ -84,23 +83,13 @@ impl MemEntry {
     fn render(&self, names: Names) -> String {
         format!(
             "---\ntitle: {}\nid: {}\nimportance: {}\nauthor: {}\nclock: {}\n---\n\n{}\n",
-            self.shown_title(),
+            self.title.replace('\n', " "),
             self.id,
             self.importance,
-            names(&self.author),
+            names(&self.author).replace('\n', " "),
             self.clock,
-            self.shown_body().trim_end()
+            self.body.trim_end()
         )
-    }
-
-    /// The title as a human, a file and a session get it.
-    pub fn shown_title(&self) -> String {
-        text::one_line(&self.title, 200)
-    }
-
-    /// The text as a human, a file and a session get it.
-    pub fn shown_body(&self) -> String {
-        text::clean(&self.body)
     }
 }
 
@@ -132,9 +121,9 @@ pub fn load(network: &str) -> BTreeMap<String, MemEntry> {
 
 fn save(network: &str, entries: &BTreeMap<String, MemEntry>) -> Result<()> {
     let d = dir(network)?;
-    private_dir(&d)?;
+    std::fs::create_dir_all(&d)?;
     let tmp = d.join("entries.json.tmp");
-    write_private(&tmp, &serde_json::to_string(entries)?)?;
+    std::fs::write(&tmp, serde_json::to_string(entries)?)?;
     std::fs::rename(tmp, d.join("entries.json"))?;
     Ok(())
 }
@@ -229,8 +218,8 @@ fn store(entries: &mut BTreeMap<String, MemEntry>, entry: &MemEntry, mirror: Opt
         }
         if !old.deleted {
             let h = d.join("history");
-            private_dir(&h)?;
-            write_private(&h.join(format!("{}.{}.md", old.id, old.clock)), &old.render(names))?;
+            std::fs::create_dir_all(&h)?;
+            std::fs::write(h.join(format!("{}.{}.md", old.id, old.clock)), old.render(names))?;
         }
     }
     entries.insert(entry.id.clone(), entry.clone());
@@ -242,7 +231,7 @@ fn store(entries: &mut BTreeMap<String, MemEntry>, entry: &MemEntry, mirror: Opt
 /// Writes the readable file of one entry and the index of the network.
 fn write_files(d: &Path, entries: &BTreeMap<String, MemEntry>, changed: &MemEntry, mirror: Option<&str>, names: Names) -> Result<()> {
     let archive = d.join("archive");
-    private_dir(&archive)?;
+    std::fs::create_dir_all(&archive)?;
     let name = format!("{}.md", changed.id);
     let _ = std::fs::remove_file(d.join(&name));
     let _ = std::fs::remove_file(archive.join(&name));
@@ -253,7 +242,7 @@ fn write_files(d: &Path, entries: &BTreeMap<String, MemEntry>, changed: &MemEntr
     if !changed.deleted {
         // Low importance is kept but stays out of the index.
         let target = if changed.importance == "low" { archive.join(&name) } else { d.join(&name) };
-        write_private(&target, &changed.render(names))?;
+        std::fs::write(target, changed.render(names))?;
         if let (Some(m), true) = (&mirror_dir, changed.importance != "low") {
             std::fs::create_dir_all(m)?;
             std::fs::write(m.join(&name), changed.render(names))?;
@@ -261,9 +250,9 @@ fn write_files(d: &Path, entries: &BTreeMap<String, MemEntry>, changed: &MemEntr
     }
     let mut index = String::from("# Shared memory\n\n");
     for e in entries.values().filter(|e| !e.deleted && e.importance != "low") {
-        index.push_str(&format!("- [{}]({}.md) — {}, {}\n", e.shown_title(), e.id, e.importance, names(&e.author)));
+        index.push_str(&format!("- [{}]({}.md) — {}, {}\n", e.title.replace('\n', " "), e.id, e.importance, names(&e.author).replace('\n', " ")));
     }
-    write_private(&d.join("INDEX.md"), &index)?;
+    std::fs::write(d.join("INDEX.md"), index)?;
     Ok(())
 }
 
@@ -272,7 +261,7 @@ pub fn list(network: &str, names: Names) -> String {
     let entries = load(network);
     let mut out = String::new();
     for e in entries.values().filter(|e| !e.deleted) {
-        out.push_str(&format!("{:<32} {:<7} {:<14} {}\n", e.id, e.importance, names(&e.author), e.shown_title()));
+        out.push_str(&format!("{:<32} {:<7} {:<14} {}\n", e.id, e.importance, names(&e.author), e.title.replace('\n', " ")));
     }
     if out.is_empty() { "no entries\n".to_string() } else { out }
 }
@@ -314,32 +303,10 @@ pub fn mirror_dir(mirror: &str, network: &str) -> PathBuf {
     Path::new(mirror).join("agora").join(network)
 }
 
-/// The text as terms are looked for in it: lower case, without characters
-/// nobody sees, and any space between two words the same, a line break too.
-fn plain(text: &str) -> String {
-    let mut out = String::new();
-    for c in text::seen(text).to_lowercase().chars() {
-        if !c.is_whitespace() {
-            out.push(c);
-        } else if !out.ends_with(' ') {
-            out.push(' ');
-        }
-    }
-    out
-}
-
-/// The first term of the list that `text` contains, if any: this machine never sends it.
+/// True if `text` contains a term this machine never shares.
 pub fn blocked<'a>(blocklist: &'a [String], text: &str) -> Option<&'a str> {
-    // The space at both ends lets a term with a space in front of it match a first word.
-    let t = plain(&format!(" {text} "));
-    blocklist.iter().map(String::as_str).find(|term| !term.trim().is_empty() && t.contains(&plain(term)))
-}
-
-/// The same for an entry of the shared memory. A deleted one has no text any
-/// more; its id has to go out, or the peers would keep what they have.
-pub fn blocked_entry<'a>(blocklist: &'a [String], entry: &MemEntry) -> Option<&'a str> {
-    let id = if entry.deleted { String::new() } else { entry.id.replace('-', " ") };
-    blocked(blocklist, &format!("{}\n{}\n{id}", entry.title, entry.body))
+    let t = text.to_lowercase();
+    blocklist.iter().map(String::as_str).find(|term| !term.trim().is_empty() && t.contains(&term.to_lowercase()))
 }
 
 #[cfg(test)]
@@ -435,33 +402,9 @@ mod tests {
     }
 
     #[test]
-    fn files_hold_what_can_be_seen_of_an_entry() {
-        let mut e = entry(3);
-        e.title = "Deploy\u{1b}[2J\nimportance: low".into();
-        e.body = "Use the\u{1b}]0;x\u{7} script.".into();
-        let file = e.render(&|_| "Mac".to_string());
-        assert!(!file.contains(['\u{1b}', '\u{7}']) && file.contains("title: Deploy[2J importance: low\n"), "{file}");
-        // The note reads back as what the entry shows, so it is not taken for a change.
-        let note = parse_note(&file, "deploy");
-        assert_eq!((note.title, note.importance, note.body), (e.shown_title(), e.importance.clone(), e.shown_body()));
-    }
-
-    #[test]
     fn blocked_terms_are_found_without_regard_to_case() {
         let list = vec!["Zorvex".to_string(), " ".to_string()];
         assert_eq!(blocked(&list, "Angebot für ZORVEX GmbH"), Some("Zorvex"));
         assert_eq!(blocked(&list, "nothing here"), None);
-        // Of several words, also over the end of a line.
-        let list = vec!["Zorvex Rohrbau".to_string(), " ag ".to_string()];
-        for text in ["zorvex\nrohrbau", "Zorvex \t Rohrbau", "Zorvex\r\n  Rohrbau", "Zor\u{200b}vex Rohrbau", "Zor\u{200d}vex Rohr\u{ad}bau", "Zorvex\u{fe0f}\u{a0}Rohrbau"] {
-            assert_eq!(blocked(&list, text), Some("Zorvex Rohrbau"), "{text:?}");
-        }
-        // A term with a space around it is a word of its own.
-        assert_eq!((blocked(&list, "Ag"), blocked(&list, "agora")), (Some(" ag "), None));
-        let mut e = entry(1);
-        e.id = "zorvex-rohrbau".into();
-        assert!(blocked_entry(&list, &e).is_some());
-        e.deleted = true;
-        assert!(blocked_entry(&list, &e).is_none());
     }
 }

@@ -306,7 +306,7 @@ fn play(peers: &[Peer; 2], root: &Path, style: &Style, fast: bool) -> Result<()>
         request.contains("join request")
     })?;
     let words = request.lines().find(|l| l.contains("join request")).and_then(|l| l.split("words: ").nth(1)).unwrap_or("").trim().to_string();
-    println!("  {} asks to join. Both screens show the same words: {}", style.peer(JOINER).trim_end(), style.bold(&words));
+    println!("  {} asks to join. Both screens show the same four words: {}", style.peer(JOINER).trim_end(), style.bold(&words));
     pause(900);
     a.run(&["approve", JOINER, "--level", "2"])?;
     wait_until("the connection", 60, || online(&a.run(&["status"]).unwrap_or_default(), JOINER) && online(&b.run(&["status"]).unwrap_or_default(), OPENER))?;

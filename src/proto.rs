@@ -5,10 +5,7 @@ use iroh::endpoint::{RecvStream, SendStream};
 use serde::{Deserialize, Serialize};
 
 pub const ALPN: &[u8] = b"agora-mesh/0";
-/// The largest message on a link to a member.
-pub const MAX_FRAME: u32 = 1 << 20;
-/// The largest one of a peer that is not approved. All it sends is a PEER_HELLO and heartbeats.
-pub const MAX_STRANGER_FRAME: u32 = 1 << 14;
+const MAX_FRAME: u32 = 1 << 20;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Member {
@@ -62,7 +59,7 @@ pub enum Msg {
         #[serde(default)]
         project: Option<String>,
         participants: Vec<Participant>,
-        /// "" for a room, "ask" for a single question, "task" for a task.
+        /// "" for a room, "ask" for a single question.
         #[serde(default)]
         mode: String,
         /// For a peer invited into a running room: what was said so far.
@@ -219,42 +216,23 @@ impl Capacity {
 /// form `- <peer name>: <package>`. Returns the index into `names` and the title.
 pub fn parse_packages(text: &str, names: &[String]) -> Vec<(usize, String)> {
     let mut out = Vec::new();
-    for (who, title) in text.lines().filter_map(package_line) {
-        if let Some(i) = names.iter().position(|n| n.to_lowercase() == who.to_lowercase()) {
+    for line in text.lines() {
+        let line = line.trim().trim_start_matches(|c: char| c == '-' || c == '*' || c == '.' || c == ')' || c.is_ascii_digit() || c == ' ');
+        let Some((who, title)) = line.split_once(':') else { continue };
+        let who = who.trim().trim_matches(|c| c == '*' || c == '`' || c == '"').to_lowercase();
+        let title = title.trim();
+        if title.is_empty() {
+            continue;
+        }
+        if let Some(i) = names.iter().position(|n| n.to_lowercase() == who) {
             out.push((i, title.to_string()));
         }
     }
     out
 }
 
-/// The name and the package of a line that gives somebody one.
-fn package_line(line: &str) -> Option<(&str, &str)> {
-    let line = line.trim().trim_start_matches(|c: char| c == '-' || c == '*' || c == '.' || c == ')' || c.is_ascii_digit() || c == ' ');
-    let (who, title) = line.split_once(':')?;
-    let (who, title) = (who.trim().trim_matches(|c| c == '*' || c == '`' || c == '"'), title.trim());
-    (!who.is_empty() && !title.is_empty()).then_some((who, title))
-}
-
-/// A SPLIT_WORK message with other names for the owners of the packages. Each
-/// machine has its own name for a peer, and a split goes by the names.
-pub fn rename_owners<'a>(text: &str, names: impl Iterator<Item = (&'a str, &'a str)> + Clone) -> String {
-    let line = |line: &str| {
-        let who = package_line(line).map(|(who, _)| who)?;
-        let (from, to) = names.clone().find(|(from, _)| from.to_lowercase() == who.to_lowercase())?;
-        (from != to).then(|| line.replacen(who, to, 1))
-    };
-    text.split('\n').map(|l| line(l).unwrap_or_else(|| l.to_string())).collect::<Vec<_>>().join("\n")
-}
-
 /// Kinds an agent may put on the first line of a contribution.
 pub const KINDS: [&str; 8] = ["PROPOSAL", "CRITIQUE", "QUESTION", "ANSWER", "SPLIT_WORK", "PASS", "CONSENSUS", "NEED_HUMAN"];
-
-/// The kind a peer gave a message, as it can stand in the head of one: capital
-/// letters, for a kind of a later version too.
-pub fn clean_kind(kind: &str) -> String {
-    let out: String = kind.chars().filter(|c| c.is_ascii_uppercase() || *c == '_').take(20).collect();
-    if out.is_empty() { "PROPOSAL".to_string() } else { out }
-}
 
 /// Splits a session's answer into kind and text. Falls back to `default`
 /// when the first line is not one of the allowed kinds.
@@ -280,13 +258,11 @@ pub async fn write_msg(send: &mut SendStream, msg: &Msg) -> Result<()> {
     Ok(())
 }
 
-/// Reads one message. `limit` is asked for the largest size once a message
-/// begins, because a peer can be approved while this waits for it.
-pub async fn read_msg(recv: &mut RecvStream, limit: impl Fn() -> u32) -> Result<Msg> {
+pub async fn read_msg(recv: &mut RecvStream) -> Result<Msg> {
     let mut len = [0u8; 4];
     recv.read_exact(&mut len).await.map_err(|e| anyhow!("{e}"))?;
     let len = u32::from_be_bytes(len);
-    if len > limit() {
+    if len > MAX_FRAME {
         bail!("frame too large: {len}");
     }
     let mut buf = vec![0u8; len as usize];
@@ -325,33 +301,11 @@ const WORDS: [&str; 64] = [
     "thistle", "timber", "tulip", "umber", "valley", "velvet", "walnut", "willow", "winter", "zephyr",
 ];
 
-/// Sixteen bits as a made-up word that can be read out: "babad", "lusab".
-fn made_up_word(bits: u16) -> String {
-    let consonant = |shift: u16| b"bdfghjklmnprstvz"[(bits >> shift & 15) as usize] as char;
-    let vowel = |shift: u16| b"aiou"[(bits >> shift & 3) as usize] as char;
-    [consonant(12), vowel(10), consonant(6), vowel(4), consonant(0)].iter().collect()
-}
-
-/// How many of the words a version before 0.6.2 shows.
-pub const OLD_WORDS: usize = 4;
-
-/// Eight words both humans compare before approving. Same on both sides. The
-/// first four are all that versions before 0.6.2 show; they hold 24 bits, which
-/// somebody who tries many keys can match, and the other four hold 64 more.
+/// Four words both humans compare before approving. Same on both sides.
 pub fn words(id_a: &str, id_b: &str) -> String {
     let (a, b) = if id_a <= id_b { (id_a, id_b) } else { (id_b, id_a) };
-    let hash = |purpose: &str| *blake3::hash(format!("{purpose}|{a}|{b}").as_bytes()).as_bytes();
-    let known = hash("agora-words")[..OLD_WORDS].iter().map(|x| WORDS[(*x & 63) as usize].to_string()).collect::<Vec<_>>();
-    let more = hash("agora-words-2")[..8].chunks(2).map(|x| made_up_word(u16::from_be_bytes([x[0], x[1]]))).collect::<Vec<_>>();
-    [known, more].concat().join(" ")
-}
-
-/// Whether the words a human typed are the ones of this pair: all eight, or the
-/// four that an earlier version shows.
-pub fn words_match(typed: &str, words: &str) -> bool {
-    let typed: Vec<String> = typed.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect();
-    let words: Vec<&str> = words.split(' ').collect();
-    (typed.len() == words.len() || typed.len() == OLD_WORDS) && typed.iter().zip(&words).all(|(a, b)| a == b)
+    let h = blake3::hash(format!("agora-words|{a}|{b}").as_bytes());
+    h.as_bytes()[..4].iter().map(|x| WORDS[(*x & 63) as usize]).collect::<Vec<_>>().join(" ")
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -399,20 +353,7 @@ mod tests {
     fn words_are_symmetric_and_bound_to_ids() {
         assert_eq!(words("a", "b"), words("b", "a"));
         assert_ne!(words("a", "b"), words("a", "c"));
-        assert_eq!(words("a", "b").split(' ').count(), 8);
-        // The first four are what a machine on 0.6.1 shows for the same pair.
-        assert_eq!(words("a", "b").split(' ').take(4).collect::<Vec<_>>(), ["raven", "timber", "saffron", "anchor"]);
-        assert_eq!((made_up_word(0), made_up_word(0xffff)), ("babab".to_string(), "zuzuz".to_string()));
-    }
-
-    #[test]
-    fn typed_words_are_the_ones_of_the_pair() {
-        let all = words("a", "b");
-        let four = all.split(' ').take(4).collect::<Vec<_>>().join(" ");
-        assert!(words_match(&all, &all) && words_match(&all.to_uppercase().replace(' ', ", "), &all) && words_match(&four, &all));
-        for wrong in ["", "amber", &all[..all.len() - 1], &four[1..], &words("a", "c"), &format!("{four} babab")] {
-            assert!(!words_match(wrong, &all), "{wrong}");
-        }
+        assert_eq!(words("a", "b").split(' ').count(), 4);
     }
 
     #[test]
@@ -429,16 +370,6 @@ mod tests {
         let text = "We split it:\n- Mac: backend API\n* **heimserver**: frontend\n2. Nobody: ignored\n- Mac:";
         assert_eq!(parse_packages(text, &names), vec![(0, "backend API".to_string()), (1, "frontend".to_string())]);
         assert!(parse_packages("no packages here", &names).is_empty());
-    }
-
-    #[test]
-    fn a_split_goes_from_one_machine_to_another() {
-        // This machine calls them Mac and Mac-2, the other one the other way round.
-        let names = [("Mac", "Mac-2"), ("Mac-2", "Mac"), ("Bro", "Büro")];
-        let text = "We split it, Mac:\n- Mac: backend for Mac\n* **mac-2**: docs\n3. Bro: tests\n- Nobody: x\n\nMac-2 agreed.";
-        let there = rename_owners(text, names.iter().copied());
-        assert_eq!(there, "We split it, Mac:\n- Mac-2: backend for Mac\n* **Mac**: docs\n3. Büro: tests\n- Nobody: x\n\nMac-2 agreed.");
-        assert_eq!(rename_owners(&there, names.iter().map(|(a, b)| (*b, *a))), text.replace("mac-2", "Mac-2"));
     }
 
     #[test]

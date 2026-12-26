@@ -8,7 +8,7 @@ use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::proto;
-use crate::state::{home, private_home, write_private};
+use crate::state::{home, write_private};
 
 /// The profile every machine has without configuring anything.
 pub const BUILTIN: &str = "claude";
@@ -68,7 +68,7 @@ fn load() -> Result<File> {
 }
 
 fn save(file: &File) -> Result<()> {
-    private_home()?;
+    std::fs::create_dir_all(home())?;
     write_private(&path(), &toml::to_string_pretty(file)?)
 }
 

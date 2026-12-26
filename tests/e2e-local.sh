@@ -22,11 +22,10 @@ b join "$TICKET" >/dev/null
 check "join request reaches the opener" 'wait_for 30 "a status | grep -q \"join request: \\\"Heimserver\\\"\""'
 WA="$(a status | sed -n 's/.*join request.*words: //p')"
 WB="$(b status | sed -n 's/.*words: //p')"
-check "both sides show the same eight words ($WA)" '[ "$(echo "$WA" | wc -w)" -eq 8 ] && [ "$WA" = "$WB" ]'
+check "both sides show the same four words ($WA)" '[ -n "$WA" ] && [ "$WA" = "$WB" ]'
 check "not a member before approval" '! a status | grep -q "Heimserver .*online"'
 
-check "words that are not the ones of the request do not approve it" '! a approve Heimserver --words "$(echo "$WA" | tr a-z b-za)" >/dev/null 2>&1 && a status | grep -q "join request"'
-a approve Heimserver --words "$WA" >/dev/null
+a approve Heimserver >/dev/null
 check "online on both sides after approval" 'wait_for 10 "a status | grep -q \"Heimserver *online\" && b status | grep -q \"Mac *online\""'
 
 b stop >/dev/null

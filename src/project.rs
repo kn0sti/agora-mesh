@@ -77,56 +77,6 @@ mod tests {
     }
 }
 
-/// The branch of a work package, `agora/<room>/<peer>`. The daemon runs git with
-/// it on its own, and the name can come from another machine, so there is no
-/// other way to get one than the two functions below, and the functions that
-/// run git take nothing else.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Branch(String);
-
-fn branch_char(c: char) -> bool {
-    c.is_alphanumeric() || matches!(c, '-' | '_' | '.')
-}
-
-impl Branch {
-    /// The branch of a peer's packages in a room.
-    pub fn of(room: &str, peer: &str) -> Branch {
-        let mut name: String = peer.to_lowercase().chars().filter(|c| branch_char(*c)).collect();
-        // What git does not take as the end of a branch's name.
-        while name.contains("..") {
-            name = name.replace("..", ".");
-        }
-        while let Some(shorter) = name.strip_suffix(".lock").or(name.strip_suffix('.')).or(name.strip_prefix('.')) {
-            name = shorter.to_string();
-        }
-        Branch(format!("agora/{room}/{}", if name.is_empty() { "peer" } else { &name }))
-    }
-
-    /// A branch another machine named, if it is one of this room's.
-    pub fn parse(room: &str, branch: &str) -> Option<Branch> {
-        let name = branch.strip_prefix("agora/")?.strip_prefix(room)?.strip_prefix('/')?;
-        let fits = (1..=64).contains(&name.chars().count()) && name.chars().all(branch_char);
-        let git_takes_it = !name.contains("..") && !name.starts_with('.') && !name.ends_with('.') && !name.ends_with(".lock");
-        (fits && git_takes_it).then(|| Branch(branch.to_string()))
-    }
-
-    /// The branch in this clone, as a full name: git reads it as nothing else.
-    fn local(&self) -> String {
-        format!("refs/heads/{}", self.0)
-    }
-
-    /// What this clone knows of the branch on origin.
-    fn remote(&self) -> String {
-        format!("refs/remotes/origin/{}", self.0)
-    }
-}
-
-impl std::fmt::Display for Branch {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
 /// What git says about a package's branch in a clone, so that a report on a
 /// package need not be taken on trust.
 pub struct BranchFacts {
@@ -140,21 +90,20 @@ pub struct BranchFacts {
     pub commits: Vec<String>,
 }
 
-pub fn branch_facts(dir: &Path, branch: &Branch) -> BranchFacts {
-    let name = branch.local();
-    let local = git(dir, &["rev-parse", "--verify", "--quiet", &name]);
-    let remote = git(dir, &["rev-parse", "--verify", "--quiet", &branch.remote()]);
+pub fn branch_facts(dir: &Path, branch: &str) -> BranchFacts {
+    let local = git(dir, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]);
+    let remote = git(dir, &["rev-parse", "--verify", "--quiet", &format!("refs/remotes/origin/{branch}")]);
     let lines = |out: Option<String>| out.map(|o| o.lines().map(|l| l.trim().to_string()).collect::<Vec<_>>()).unwrap_or_default();
     BranchFacts {
-        head: local.as_ref().and_then(|_| git(dir, &["log", "-1", "--format=%h %s", &name, "--"])),
+        head: local.as_ref().and_then(|_| git(dir, &["log", "-1", "--format=%h %s", branch])),
         pushed: local.is_some() && local == remote,
         uncommitted: lines(git(dir, &["status", "--short"])).into_iter().take(8).collect(),
-        commits: if local.is_some() { lines(git(dir, &["log", "-4", "--format=%h %s", &name, "--"])) } else { vec![] },
+        commits: if local.is_some() { lines(git(dir, &["log", "-4", "--format=%h %s", branch])) } else { vec![] },
     }
 }
 
 /// One line for a report that says its package is done.
-pub fn check_line(who: &str, branch: &Branch, f: &BranchFacts) -> String {
+pub fn check_line(who: &str, branch: &str, f: &BranchFacts) -> String {
     let branch_part = match (&f.head, f.pushed) {
         (None, _) => format!("there is no branch `{branch}` in its clone, so nothing was committed for this package"),
         (Some(head), true) => format!("`{branch}` is at {head} and pushed"),
@@ -169,7 +118,7 @@ pub fn check_line(who: &str, branch: &Branch, f: &BranchFacts) -> String {
 }
 
 /// What the taker of a package is told about the state its first owner left it in.
-pub fn handover_note(who: &str, branch: &Branch, f: &BranchFacts) -> String {
+pub fn handover_note(who: &str, branch: &str, f: &BranchFacts) -> String {
     let mut note = check_line(who, branch, f);
     if f.commits.len() > 1 {
         note.push_str(&format!(" Its last commits: {}.", f.commits.join("; ")));
@@ -181,13 +130,12 @@ pub fn handover_note(who: &str, branch: &Branch, f: &BranchFacts) -> String {
 }
 
 /// Fetches one branch from origin, giving up after 20 seconds and never asking for a password.
-/// Changes the remote-tracking ref of that branch and nothing else: no tags, no submodules.
-fn fetch(dir: &Path, branch: &Branch) {
+fn fetch(dir: &Path, branch: &str) {
     use std::process::Stdio;
     let child = Command::new("git")
         .arg("-C")
         .arg(dir)
-        .args(["fetch", "-q", "--no-tags", "--no-recurse-submodules", "--", "origin", &format!("+{}:{}", branch.local(), branch.remote())])
+        .args(["fetch", "-q", "origin", branch])
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -211,14 +159,14 @@ fn next_line(body: &str) -> Option<String> {
 
 /// What the taker of a package can fetch: the state of its branch on origin,
 /// read on the taker's machine, so it does not depend on the peer that stopped.
-pub fn origin_note(dir: &Path, branch: &Branch) -> String {
+pub fn origin_note(dir: &Path, branch: &str) -> String {
     fetch(dir, branch);
-    let remote = branch.remote();
+    let remote = format!("refs/remotes/origin/{branch}");
     if git(dir, &["rev-parse", "--verify", "--quiet", &remote]).is_none() {
         return format!("Fetched here: origin has no branch `{branch}`, so nothing of this package was pushed. Start it from the plan.");
     }
-    let commits = git(dir, &["log", "-4", "--format=%h %s", &remote, "--"]).map(|o| o.lines().map(|l| l.trim().to_string()).collect::<Vec<_>>().join("; ")).unwrap_or_default();
-    let next = match git(dir, &["log", "-1", "--format=%b", &remote, "--"]).as_deref().and_then(next_line) {
+    let commits = git(dir, &["log", "-4", "--format=%h %s", &remote]).map(|o| o.lines().map(|l| l.trim().to_string()).collect::<Vec<_>>().join("; ")).unwrap_or_default();
+    let next = match git(dir, &["log", "-1", "--format=%b", &remote]).as_deref().and_then(next_line) {
         Some(n) => format!(" Its last commit says what was to come next: {n}."),
         None => String::new(),
     };
@@ -239,73 +187,14 @@ mod branch_tests {
     #[test]
     fn a_report_says_what_git_says() {
         let none = BranchFacts { head: None, pushed: false, uncommitted: vec![], commits: vec![] };
-        let branch = Branch::of("r", "Mac");
-        assert!(check_line("Mac", &branch, &none).contains("there is no branch `agora/r/mac`"));
+        assert!(check_line("Mac", "agora/r/mac", &none).contains("there is no branch `agora/r/mac`"));
         let local =
             BranchFacts { head: Some("abc1234 Add it".into()), pushed: false, uncommitted: vec![" M a.rs".into()], commits: vec!["abc1234 Add it".into(), "def5678 Start".into()] };
-        let line = check_line("Mac", &branch, &local);
+        let line = check_line("Mac", "agora/r/mac", &local);
         assert!(line.contains("is at abc1234 Add it and not pushed") && line.contains("; 1 changed file in that clone is not committed."));
-        let note = handover_note("Mac", &branch, &local);
+        let note = handover_note("Mac", "agora/r/mac", &local);
         assert!(note.contains("Its last commits: abc1234 Add it; def5678 Start.") && note.contains("not available to anyone else:  M a.rs."));
         let pushed = BranchFacts { head: Some("abc1234 Add it".into()), pushed: true, uncommitted: vec![], commits: vec!["abc1234 Add it".into()] };
-        assert_eq!(check_line("Mac", &branch, &pushed), "Checked on Mac: `agora/r/mac` is at abc1234 Add it and pushed.");
-    }
-
-    #[test]
-    fn a_branch_from_a_peer_is_one_of_the_room() {
-        for name in ["Heimserver", "Büro", "mac-2_b.local", "a..b", "x.lock", ".", "Mac (home)"] {
-            let branch = Branch::of("0a1b", name);
-            assert_eq!(Branch::parse("0a1b", &branch.to_string()), Some(branch.clone()), "{name}");
-        }
-        assert_eq!(Branch::of("0a1b", "Heimserver").to_string(), "agora/0a1b/heimserver");
-        for bad in [
-            "",
-            "main",
-            "--quiet",
-            "-q",
-            "agora/0a1b/",
-            "agora/other/mac",
-            "agora/0a1b/mac/more",
-            "agora/0a1b/mac:refs/heads/main",
-            "+agora/0a1b/mac",
-            "refs/heads/agora/0a1b/mac",
-            "agora/0a1b/ma c",
-            "agora/0a1b/mac\nmain",
-            "agora/0a1b/$(id)",
-            "agora/0a1b/*",
-            "agora/0a1b/a..b",
-            "agora/0a1b/mac.lock",
-        ] {
-            assert_eq!(Branch::parse("0a1b", bad), None, "{bad}");
-        }
-    }
-
-    /// An origin with two branches and a tag, and an empty clone of it.
-    fn origin_and_clone(name: &str) -> (PathBuf, PathBuf) {
-        let root = std::env::temp_dir().join(format!("agora-test-{name}-{}-{:08x}", std::process::id(), rand::random::<u32>()));
-        let (origin, clone) = (root.join("origin"), root.join("clone"));
-        for dir in [&origin, &clone] {
-            std::fs::create_dir_all(dir).unwrap();
-            git(dir, &["init", "-q"]);
-        }
-        let id = ["-c", "user.name=t", "-c", "user.email=t@example.org"];
-        let commit = |message: &str| git(&origin, &[&id[..], &["commit", "-q", "--allow-empty", "-m", message]].concat());
-        commit("Start");
-        git(&origin, &["checkout", "-q", "-b", "agora/0a1b/mac"]);
-        commit("Half the work\n\nNext: the second half");
-        git(&origin, &["tag", "v1"]);
-        git(&origin, &["branch", "other"]);
-        git(&clone, &["remote", "add", "origin", &origin.to_string_lossy()]);
-        (root, clone)
-    }
-
-    #[test]
-    fn looking_at_origin_changes_the_tracking_ref_of_that_branch_only() {
-        let (root, clone) = origin_and_clone("fetch");
-        let note = origin_note(&clone, &Branch::parse("0a1b", "agora/0a1b/mac").unwrap());
-        assert!(note.contains("Half the work") && note.contains("what was to come next: the second half"), "{note}");
-        assert_eq!(git(&clone, &["for-each-ref", "--format=%(refname)"]).as_deref(), Some("refs/remotes/origin/agora/0a1b/mac"));
-        assert!(origin_note(&clone, &Branch::of("0a1b", "Laptop")).contains("origin has no branch"));
-        let _ = std::fs::remove_dir_all(root);
+        assert_eq!(check_line("Mac", "b", &pushed), "Checked on Mac: `b` is at abc1234 Add it and pushed.");
     }
 }
