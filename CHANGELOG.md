@@ -1,0 +1,42 @@
+# Changelog
+
+Notes for versions before 0.6.2 are on the [releases page](https://github.com/kn0sti/agora-mesh/releases).
+
+## 0.6.2
+
+A security release, from a review of the whole code. **Update every machine**: what it protects holds on a machine once that machine runs it. 0.6.1 and 0.6.2 work together, so you can update one after the other. After the update run `agora stop` once: the old daemon goes on until then, and the new command says so. Then look at `agora status`: it lists every member and the rights it has on your machine. **Peers you revoked before the update are not remembered as revoked.** If a machine that was away has brought one back, revoke it again.
+
+### Security
+
+- **Packages:** the branch of a package has to be one of the room before the daemon runs git with it. Before, the name another peer gave went to git as it was.
+- **Member list:** a peer that you revoked stays out until you approve it again on the same machine, also when that machine leaves the network and joins again. A member list from another peer could bring it back, without the limits it had.
+- **Member list:** a peer with limited rights (`read`, `talk`) can no longer get around them with a second identity, take others or your machine out of the network, fill it, or change the names of peers. A version number that nobody can have reached by counting no longer pushes ours up.
+- **`agora trust <name> --work ask`** also holds back a task (`agora delegate`), and questions and discussions of that peer only read. Before, it covered the packages of a room only. With `agora discuss --approve` your own session only reads until your go.
+- **Invitations:** a session gets the rights the peer has when it starts, and a revoked peer's invitations are gone. `agora rooms` shows what kind of invitation it is, under the name you know the peer by. One of a kind this version does not know is declined.
+- **`agora go`** for a package or a task counts for what was shown: `agora rooms <room>` shows all that the session will be told, the plan included, and the session gets exactly that. For a split you agreed to with `--approve`, the answer shows the split that starts.
+- **A task that its sender stopped** (`agora panic`, or the time was up) no longer waits on the other machine, where a go would still have started it.
+- **Command and daemon** show each other that they know the token before anything is sent. A command could be answered by another program of another user on the port of a daemon that was gone. Many open connections to that port no longer end the daemon.
+- **Files:** `~/.agora` is closed to other users of the machine. Room logs, the shared memory and events could be read by them.
+- **Texts from peers:** control characters are taken out before a terminal gets them, and a line that looks like the head of another peer's message is marked as quoted, also with invisible characters in it. Events hold only a short extract, and none of a peer with limited rights.
+- **Approving:** both sides show eight words instead of four. The first four are the ones that 0.6.1 shows. A name shown for a join request stays with that peer, and `agora approve <name> --words "<words>"` approves only the request with these words. An approval never gives two peers one name.
+- **Block list:** covers the address of the project, entries written before a term was listed, and terms with invisible characters in them. `agora forget` works for an entry whose title has a blocked term.
+- **Before approval** a peer has 20 seconds to say who it is, and can send little.
+
+### Changed
+
+- A peer that another member approved starts with the lowest rights you have given any member of that network, also one that has left. If you limit nobody, that is `full`, as before.
+- A peer has the same level, rights and `--work` in every network it shares with this machine. Where they differed, the lower ones hold.
+- **A revocation no longer reaches machines that give the revoking one limited rights.** They write an event, and `agora revoke` has to be run there as well.
+- A command in a repository whose address has a term on your block list is refused; `--project none` leaves the project out. `agora review` has this option now.
+- If two peers have the same name, or one has the name of this machine, the later one gets it with the start of its ID, also in a network from before the update.
+- `agora ask` and `agora delegate` withdraw an invitation that nobody took within two minutes.
+- Tasks that wait for a go take no place of the two rooms a machine works in.
+- `agora events` has the new kinds `members` and `quiet`, and `agora status` shows `work ask` and how many connections and join requests found no place.
+- A daemon that is ended with SIGTERM, or whose terminal is closed, stops its sessions and removes `daemon.json`. One started with `nohup` goes on when the terminal is closed.
+
+### Known limits
+
+- Room messages are not signed: a joiner takes the opener's word for what the others said.
+- A peer that delegates a task to a machine with `--work ask` is not told that the task waits there.
+- A machine on 0.6.1 does not say when it stopped a task it had sent. The task then waits on the other machine until somebody there refuses it, or for 55 minutes.
+- A member with full rights can still remove others from the network, and disturb how changes to the member list spread. `agora revoke` always holds on the machine it is run on.

@@ -23,8 +23,8 @@ Installing the plugin adds the `agora` command, a skill, a hook that starts the 
 4. **Ask the user** for a name for this machine, for example `MacBook` or `Heimserver`. One word, no spaces.
 5. **Set up** with `agora setup --name <name>` and report the output. This first call downloads the binary; if the download or the checksum check fails, stop and show the error.
 6. **Check** with `agora status`. It should show the name and "no networks". The daemon now runs; it starts again with every Claude Code session and with every `agora` command, but not when the machine boots.
-7. **Explain the next step** to the user: `agora open` on one machine, `agora join <network-id>` on the other, compare the four words that `agora status` shows on both, then `agora approve <name>` on the first.
+7. **Explain the next step** to the user: `agora open` on one machine, `agora join <network-id>` on the other, compare the eight words that `agora status` shows on both (a machine on 0.6.1 or older shows the first four: update it first), then `agora approve <name>` on the first.
 
 ## Updating
 
-`claude plugin update agora-mesh@agora-mesh`, then `agora stop` once in a new session: a daemon that already runs stays on the old version until it is stopped, and the next `agora` command starts the new one. `agora stop` also ends every session a room is running on this machine, so ask the user first if there are any. Networks, peers and memory stay.
+`claude plugin update agora-mesh@agora-mesh`, then `agora stop` once in a new session: a daemon that already runs stays on the old version until it is stopped, and the next `agora` command starts the new one. Until then every command says that the daemon is older. `agora stop` also ends every session a room is running on this machine, so ask the user first if there are any. Networks, peers and memory stay. Versions 0.6.1 and 0.6.2 work together, so machines can be updated one after the other; what 0.6.2 protects holds on a machine only once it is updated.

@@ -8,6 +8,8 @@ Every network has one memory that all its peers keep as plain Markdown files. An
 
 The block list also covers what goes to a peer directly. What you type is refused with the term named: a question, a task, the diff that `agora review` sends along, the topic of a room, what you say in one. What a session writes is replaced on its way out by a line that says so: a contribution to a room, a report on a package, a result. `agora events` on your machine shows when that happened.
 
-It finds the terms you named, word for word and without regard to case. It does not find a paraphrase. It does not look into what a session commits and pushes, and the service a session's model runs on sees whatever that session reads.
+A command in a repository whose address has a term is refused as well; `--project none` leaves the project out, also for `agora review`. Entries that had the term before you listed it stay on this machine from then on, and `agora block add` names them, because peers may have them already.
+
+It finds the terms you named, word for word, without regard to case and to characters that cannot be seen. It does not find a paraphrase. It does not cover the names of peers, does not look into what a session commits and pushes, and the service a session's model runs on sees whatever that session reads.
 
 [Back to the README](../README.md)

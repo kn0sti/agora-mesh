@@ -1,24 +1,29 @@
 //! `agora` — command and daemon of agora-mesh. See ARCHITECTURE.md.
 
+mod control;
 mod daemon;
 mod demo;
 mod harness;
+mod members;
 mod memory;
 mod project;
 mod proto;
 mod room;
 mod session;
 mod state;
+#[cfg(test)]
+mod testing;
+mod text;
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::net::TcpStream;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
 
-use daemon::{DaemonInfo, Request, Response};
+use control::{Connection, DaemonInfo};
 use state::State;
 
 /// Prints a line. A reader that stops early (`agora status | grep -q ...`) is not an error.
@@ -60,9 +65,12 @@ enum Cmd {
     Open,
     /// Ask to join a network
     Join { network_id: String },
-    /// Approve a join request after comparing the four words
+    /// Approve a join request after comparing the words on both screens
     Approve {
         name: String,
+        /// The words you compared; the request is approved only if they are its words
+        #[arg(long, default_value = "")]
+        words: String,
         /// Knowledge level 1, 2 or 3
         #[arg(long, default_value = "1")]
         level: String,
@@ -83,7 +91,7 @@ enum Cmd {
         /// full, read or talk: what this peer's sessions may do here. Unchanged if not given
         #[arg(long, default_value = "")]
         rights: String,
-        /// ask or auto: with ask, a work package from a room this peer opened waits for `agora go` here
+        /// ask or auto: with ask, a task of this peer, and a package from a room it opened, waits for `agora go` here, and everything else it asks for only reads
         #[arg(long, default_value = "")]
         work: String,
     },
@@ -161,6 +169,9 @@ enum Cmd {
         /// What to diff against; default: the remote's default branch
         #[arg(long, default_value = "")]
         base: String,
+        /// Git repository the peer looks things up in; default: the one you are in. "none" for no project: it sees the diff only
+        #[arg(long, default_value = "")]
+        project: String,
     },
     /// Run a shell command for every event, for example to message your phone; "off" stops it
     Notify { command: String },
@@ -183,14 +194,14 @@ enum Cmd {
     },
     /// Remove an entry from the shared memory on all peers
     Forget { id: String },
-    /// Terms that must never go into the shared memory from this machine
+    /// Terms that must never leave this machine: not into the shared memory, and not to a peer
     Block {
         #[command(subcommand)]
         action: BlockCmd,
     },
     /// Mirror the shared memory into an Obsidian vault folder, or "off"
     Obsidian { path: String },
-    /// Print what happened: join requests, invitations, paused and closed rooms, important memory entries
+    /// Print what happened: join requests, changes to the members, invitations, work that waits for you, paused and closed rooms, important memory entries
     Events {
         /// Keep running and print new events as they happen
         #[arg(long)]
@@ -216,8 +227,8 @@ enum Cmd {
     },
     /// Wait for the result of a room that paused for a human
     Wait { room: String },
-    /// List running rooms and open invitations
-    Rooms,
+    /// List running rooms and open invitations, or show all of one that waits for you
+    Rooms { room: Option<String> },
     /// Accept a room invitation
     Accept { room: String },
     /// Decline a room invitation
@@ -230,9 +241,9 @@ enum Cmd {
         #[arg(long, default_value = "0")]
         turns: String,
     },
-    /// Let the work start: the split a room you opened agreed on, or the package that waits on this machine
+    /// Let the work start: the split a room you opened agreed on, or the package or task that waits on this machine
     Go { room: String },
-    /// End a room that waits for you without the work, or refuse the package that waits on this machine
+    /// End a room that waits for you without the work, or refuse the package or task that waits on this machine
     Cancel { room: String },
     /// Follow a room's log
     Watch { room: String },
@@ -329,7 +340,7 @@ fn main() -> Result<()> {
         Cmd::Status => call("status", &[]),
         Cmd::Open => call("open", &[]),
         Cmd::Join { network_id } => call("join", &[("ticket", network_id)]),
-        Cmd::Approve { name, level, rights } => call("approve", &[("name", name), ("level", level), ("rights", rights)]),
+        Cmd::Approve { name, words, level, rights } => call("approve", &[("name", name), ("words", words), ("level", level), ("rights", rights)]),
         Cmd::Reject { name } => call("reject", &[("name", name)]),
         Cmd::Revoke { name } => call("revoke", &[("name", name)]),
         Cmd::Discuss { topic, with, turns, tokens, project, remember, lean, model, harness, approve, work_minutes, work_tokens } => call(
@@ -354,7 +365,7 @@ fn main() -> Result<()> {
         Cmd::Ask { question, with, model, project } => call("ask", &[("question", question), ("with", with), ("model", model), ("project", project), ("cwd", cwd())]),
         Cmd::Delegate { task, with, model, project } => call("delegate", &[("question", task), ("with", with), ("model", model), ("project", project), ("cwd", cwd())]),
         Cmd::Peers => call("peers", &[]),
-        Cmd::Review { with, base } => review(with, base),
+        Cmd::Review { with, base, project } => review(with, base, project),
         Cmd::Notify { command } => call("notify", &[("command", command)]),
         Cmd::Remember { text, title, importance, network } => call("remember", &[("text", text), ("title", title), ("importance", importance), ("network", network)]),
         Cmd::Memory { action } => match action.unwrap_or(MemoryCmd::List) {
@@ -386,7 +397,7 @@ fn main() -> Result<()> {
         Cmd::Trust { name, level, rights, work } => call("trust", &[("name", name), ("level", level), ("rights", rights), ("work", work)]),
         Cmd::Go { room } => call("go", &[("room", room)]),
         Cmd::Cancel { room } => call("cancel", &[("room", room)]),
-        Cmd::Rooms => call("rooms", &[]),
+        Cmd::Rooms { room } => call("rooms", &[("room", room.unwrap_or_default())]),
         Cmd::Accept { room } => call("accept", &[("room", room)]),
         Cmd::Decline { room } => call("decline", &[("room", room)]),
         Cmd::Say { room, text, turns } => call("say", &[("room", room), ("text", text), ("turns", turns)]),
@@ -434,33 +445,26 @@ fn setup(name: &str) -> Result<()> {
     }
     let key: [u8; 32] = rand::random();
     let public = iroh::SecretKey::from_bytes(&key).public();
-    State { name: name.to_string(), secret_key: data_encoding::HEXLOWER.encode(&key), networks: vec![], projects: vec![], blocklist: vec![], obsidian: None, notify: None }
-        .save()?;
+    State { name: name.to_string(), secret_key: data_encoding::HEXLOWER.encode(&key), ..State::default() }.save()?;
     say!("Set up peer \"{name}\" with id {public}");
     say!("Data directory: {}", state::home().display());
     Ok(())
 }
 
-fn read_info() -> Option<DaemonInfo> {
-    serde_json::from_str(&std::fs::read_to_string(DaemonInfo::path()).ok()?).ok()
-}
-
-fn connect() -> Option<(TcpStream, DaemonInfo)> {
-    let info = read_info()?;
-    let stream = TcpStream::connect_timeout(&([127, 0, 0, 1], info.port).into(), Duration::from_secs(2)).ok()?;
-    Some((stream, info))
+fn connect() -> Result<Option<Connection>> {
+    DaemonInfo::read().map_or(Ok(None), |info| Connection::open(&info))
 }
 
 /// Connects to the daemon and starts it first if it is not running.
-fn connect_or_start() -> Result<(TcpStream, DaemonInfo)> {
-    if let Some(c) = connect() {
+fn connect_or_start() -> Result<Connection> {
+    if let Some(c) = connect()? {
         return Ok(c);
     }
     if State::load()?.is_none() {
         bail!("not set up yet: run `agora setup --name <peer-name>` first");
     }
     let _ = std::fs::remove_file(DaemonInfo::path());
-    let log = std::fs::OpenOptions::new().create(true).append(true).open(state::home().join("daemon.log"))?;
+    let log = state::append_private(&state::home().join("daemon.log"))?;
     keep_std_handles_from_children();
     std::process::Command::new(std::env::current_exe()?)
         .arg("daemon")
@@ -471,7 +475,7 @@ fn connect_or_start() -> Result<(TcpStream, DaemonInfo)> {
         .context("starting the daemon")?;
     for _ in 0..100 {
         std::thread::sleep(Duration::from_millis(100));
-        if let Some(c) = connect() {
+        if let Some(c) = connect()? {
             return Ok(c);
         }
     }
@@ -500,24 +504,31 @@ fn keep_std_handles_from_children() {
 fn keep_std_handles_from_children() {}
 
 fn call(cmd: &str, args: &[(&str, String)]) -> Result<()> {
-    let (mut stream, info) = connect_or_start()?;
-    let args: HashMap<String, String> = args.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
-    let req = Request { token: info.token, cmd: cmd.to_string(), args };
-    stream.write_all(format!("{}\n", serde_json::to_string(&req)?).as_bytes())?;
-    let mut line = String::new();
-    BufReader::new(stream).read_line(&mut line)?;
-    let resp: Response = serde_json::from_str(&line).map_err(|_| anyhow!("the daemon gave no valid answer"))?;
+    let daemon = connect_or_start()?;
+    if let Some(info) = DaemonInfo::read().filter(DaemonInfo::outdated) {
+        eprintln!(
+            "The running daemon is older than this command ({}), and its rules hold until it ends: `agora stop` ends it, the next command starts the new one.",
+            control::VERSION
+        );
+        // One before 0.6.2 approves whatever the words are.
+        if !info.proves && cmd == "approve" && args.iter().any(|(k, v)| *k == "words" && !v.trim().is_empty()) {
+            bail!("not approved: this daemon does not check the words. Run `agora stop`, then this command again");
+        }
+    }
+    let resp = daemon.request(cmd, args.iter().map(|(k, v)| (k.to_string(), v.clone())).collect())?;
+    // Much of what the daemon answers was written on another machine.
+    let text = text::clean(&resp.text);
     if resp.ok {
-        say!("{}", resp.text.trim_end());
+        say!("{}", text.trim_end());
         Ok(())
     } else {
-        bail!("{}", resp.text)
+        bail!("{text}")
     }
 }
 
 /// Sends the difference between the working tree and a base branch to a peer
 /// and prints its findings.
-fn review(with: String, base: String) -> Result<()> {
+fn review(with: String, base: String, project: String) -> Result<()> {
     let git = |args: &[&str]| -> Option<String> {
         let out = std::process::Command::new("git").args(args).output().ok()?;
         out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
@@ -541,12 +552,16 @@ fn review(with: String, base: String) -> Result<()> {
         diff.truncate(cut);
         note = format!("\nThe diff was cut off after {MAX} bytes; say that your review covers only the part you saw.");
     }
+    let context = if project == "none" {
+        "You have no clone of the project; judge what the diff shows, and say what you would have to look up."
+    } else {
+        "You have your own clone of the project for context, but the change is not applied there; judge what the diff shows."
+    };
     let question = format!(
-        "Review this change (diff against {base}). You have your own clone of the project for context, but the change is not applied there; \
-judge what the diff shows. Report findings ordered by severity, one per line as `file:line - problem - suggestion`. \
+        "Review this change (diff against {base}). {context} Report findings ordered by severity, one per line as `file:line - problem - suggestion`. \
 Report only what you are confident is wrong or risky, and say plainly if you find nothing.{note}\n\n```diff\n{diff}\n```"
     );
-    call("ask", &[("question", question), ("with", with), ("project", String::new()), ("cwd", cwd())])
+    call("ask", &[("question", question), ("with", with), ("project", project), ("cwd", cwd())])
 }
 
 /// Prints events.log: the last 20 lines, or with `follow` every new line as it
@@ -556,7 +571,7 @@ fn events(follow: bool) -> Result<()> {
     let show = |line: &str| {
         let mut parts = line.splitn(3, '\t');
         if let (Some(_), Some(kind), Some(text)) = (parts.next(), parts.next(), parts.next()) {
-            say!("[agora] {kind}: {text}");
+            say!("[agora] {kind}: {}", text::clean(text));
         }
     };
     let text = std::fs::read_to_string(&path).unwrap_or_default();
@@ -612,7 +627,7 @@ fn stats() -> Result<()> {
             n("tokens_out"),
             all,
             n("duration_s"),
-            v["reason"].as_str().unwrap_or("?")
+            text::one_line(v["reason"].as_str().unwrap_or("?"), 80)
         );
         sum_in += n("tokens_in");
         sum_out += n("tokens_out");
@@ -634,7 +649,7 @@ fn watch(room: &str) -> Result<()> {
         let done = dir.join("result.md").exists();
         let text = std::fs::read_to_string(&log)?;
         if text.len() > shown {
-            print!("{}", &text[shown..]);
+            print!("{}", text::clean(&text[shown..]));
             std::io::stdout().flush()?;
             shown = text.len();
         }
@@ -649,18 +664,16 @@ fn watch(room: &str) -> Result<()> {
 /// the control socket, so it can only reach the daemon that owns this data
 /// directory, never another process that happens to have its old pid.
 fn stop() -> Result<()> {
-    let Some((mut stream, info)) = connect() else {
+    let Some(daemon) = connect()? else {
         // Nothing answers: at most a file left behind by a daemon that died.
         let _ = std::fs::remove_file(DaemonInfo::path());
         say!("The daemon is not running.");
         return Ok(());
     };
-    let req = Request { token: info.token, cmd: "shutdown".into(), args: HashMap::new() };
-    stream.write_all(format!("{}\n", serde_json::to_string(&req)?).as_bytes())?;
-    let mut line = String::new();
-    let _ = BufReader::new(stream).read_line(&mut line);
+    let port = daemon.port;
+    let _ = daemon.request("shutdown", HashMap::new());
     for _ in 0..50 {
-        if TcpStream::connect_timeout(&([127, 0, 0, 1], info.port).into(), Duration::from_millis(200)).is_err() {
+        if TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(200)).is_err() {
             break;
         }
         std::thread::sleep(Duration::from_millis(100));
