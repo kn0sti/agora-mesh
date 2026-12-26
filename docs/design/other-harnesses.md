@@ -18,7 +18,7 @@ The room logic in `src/room.rs` uses a session through a small surface. This is 
 |---|---|---|
 | start in a directory, with the room rules and a rights level (`talk`, `read`, `work`) | flags `--append-system-prompt`, `--tools`, `--permission-mode` | yes |
 | send one message, get the final answer text | one line on stdin, the `result` event | yes |
-| stop a running turn and everything it started | kill the process group | yes |
+| stop a running turn and everything it started | kill the process and all that came from it; its group alone misses the commands | yes |
 | tokens in and out per turn | `result.usage` | no, see section 6 |
 | the model the session runs on | `system/init` | no |
 | how full the usage limit is, and when it resets | `rate_limit_event` | no |
@@ -248,7 +248,7 @@ Steps 1 to 3: the session interface (`src/session.rs`), profiles and presets (`s
 - **Rules of the room** go in front of the first message for every agent. The protocol's client system prompt is not used yet.
 - **Modes.** No preset sets an agent's mode. The rights are enforced by answering permission requests; a profile can name the agent's own mode per rights level in `modes`, and then failing to set it stops the session.
 - **Tokens.** The draft field is read as a running total of the session, as its schema describes it; an agent that counts per turn is recognised only when its number goes down.
-- **Stopping a turn** kills the agent's process group right away. `session/cancel` is not sent first, because the session is not used again after a stop.
+- **Stopping a turn** kills the agent and everything it started right away. `session/cancel` is not sent first, because the session is not used again after a stop.
 - **Permission mode on another model service.** Found by running the real Claude Code against a local stand-in: `auto` cannot run its safety check there ([measurement](../measurements/2026-11-claude-code-on-another-service.md)). Presets therefore set no mode, `agora harness add` explains the consequence, and `--permission-mode` is the user's decision.
 - **Credentials.** A session whose profile names another address gets `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` from the profile only.
 - **Presets** exist for the providers and agents of section 3 whose variables or commands the research confirmed. Xiaomi, Volcengine, StepFun and Tencent are reachable through `anthropic-compatible`.

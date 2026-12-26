@@ -133,7 +133,7 @@ agora-mesh does not replace that. It connects existing agents across machines so
 | `agora trust <name> --work ask` | work from this peer waits for your go on this machine |
 | `agora trust <name> --rights read` | this peer's sessions here may only read (`talk`: no tools at all) |
 | `agora revoke <name>` | remove a peer |
-| `agora panic` | stop every room and session on this machine |
+| `agora panic` | stop every room and session on this machine, with the commands they are running |
 
 By default a room that agrees starts working at once, with full rights. [The details](docs/security.md).
 

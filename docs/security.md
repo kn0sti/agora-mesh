@@ -11,7 +11,7 @@ Connect only machines and people you trust with a shell on your computer. Connec
 | `agora trust <name> --work ask` | a work package from a room this peer opened, or a task it delegates, waits for your `agora go` before a session starts on it; its questions and discussions only read |
 | `agora discuss … --approve` | a room you open waits for your go once the peers agreed on a split |
 | `agora revoke <name>` | remove a peer; it stays out until you approve it again on this machine. The other members take that over, except those that give this machine limited rights: revoke it there as well |
-| `agora panic` | stop every room and its session on this machine |
+| `agora panic` | stop every room on this machine, its sessions, and the commands these are running |
 
 **A go before the work.** By default a room that agreed on a split starts working at once, and a package that lands on your machine is built on arrival. Two switches put a human in between: `agora discuss --approve` on the machine that opens a room, and `agora trust <name> --work ask` on a machine that receives work from that peer. Until the go, nothing is changed on the machine with the switch: the sessions it starts for that room or that peer only read. `agora rooms <room>` shows what you decide about, with all that the session will be told, and the go counts for exactly that. A task that its sender no longer waits for is gone.
 

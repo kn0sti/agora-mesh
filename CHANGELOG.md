@@ -4,20 +4,28 @@ Notes for versions before 0.6.2 are on the [releases page](https://github.com/kn
 
 ## 0.7.0
 
-What happens to the work is easier to follow, and what git could not find out is no longer told as if it were not there. 0.6.1, 0.6.2 and 0.7.0 work together, so you can update one machine after the other. After the update run `agora stop` once: the old daemon goes on until then.
+What happens to the work is easier to follow, a machine that stops really stops and says so, and what git could not find out is no longer told as if it were not there. 0.6.1, 0.6.2 and 0.7.0 work together, so you can update one machine after the other. After the update run `agora stop` once: the old daemon goes on until then.
 
 ### Added
 
 - **Files changed on more than one branch:** when a room closes after a work phase, the result names every file that was changed on more than one of the pushed branches, and by whom. If a branch could not be compared, or its last report does not say that all of it is on origin, the result says that the comparison is incomplete ([#32](https://github.com/kn0sti/agora-mesh/issues/32)).
-- **Progress during the work phase:** while a session works on a package, its new commits appear in `agora watch` on every machine as a short line with the subject, at most every 30 seconds and 20 times per package. The lines are for humans only: no session is told them, and they cost no tokens. Machines on 0.6.1 or 0.6.2 do not show them, and in a room opened on one of these every other machine shows only its own. `AGORA_PROGRESS_EVERY=0` turns them off for the packages of a machine ([#33](https://github.com/kn0sti/agora-mesh/issues/33)).
+- **Progress during the work phase:** while a session works on a package, its new commits appear in `agora watch` on every machine as a short line with the subject, at most every 30 seconds and 20 times per package. The lines are for humans only: no session is told them, and they cost no tokens. Machines on 0.6.1 or 0.6.2 do not show them, and in a room opened on one of these every other machine shows only its own. `AGORA_PROGRESS_EVERY=0` turns them off for the packages of a machine. A package that is done sooner shows none ([#33](https://github.com/kn0sti/agora-mesh/issues/33)).
 
 ### Changed
 
 - The report on a package that ends as blocked now comes with what git says about its branch too, as one that is done always did.
 - `agora discuss`, `ask` and `delegate` are refused in a repository that git cannot read. Before, they went on without the project and did not say so. `--project none` leaves it out.
+- **A machine that is stopped takes leave of its rooms.** `agora stop`, a logout and a `kill` tell the other peers at once: a room that was opened there closes everywhere, and from another room that machine drops out, so that a peer that is there takes its package over. Before, the others heard of it when the daemon was back, or waited for up to 65 minutes; for a machine on 0.6.1 or 0.6.2 that stops they still do.
+- **The branch of a package** starts from origin's main branch if the clone is still on the branch of an earlier room and the work does not build on that. Before, it always started from the current HEAD, so the unmerged work of one room was in the branches of the next. Each clone stays on the branch of its package afterwards, also the one you started the room in: switch back before you go on.
+- After a consensus without a split of the work, the last line of the result says `no work phase`, and the session that writes the result is told to say so if the topic asked for work. The critic of a plan in such a room is asked to answer with a split.
+- A message that begins with a sentence and has its kind on a later line of its own counts as that kind. It counted as a proposal.
+- Reports on a package repeat only the first 80 characters of its title, the subject of a commit is in quotation marks, and a peer that takes a package over is told the last commits of the branch without those of the main branch. Token counts say that they include what is read from the cache.
 
 ### Fixed
 
+- **`agora panic` and `agora stop` end the commands that a session is running.** Claude Code gives each command a process group of its own, which was not killed: a command that was running could still commit and push. On Windows the daemon still ends only the agent itself.
+- `agora watch` came to no end on a machine that left the room or whose daemon was stopped, and `agora wait` did not know the room. The rooms of a daemon that was killed are closed when the next one starts.
+- Limits that you set for a peer while git looks for the clone hold for the session that starts then.
 - **Takeover:** if the machine that takes a package over could not reach origin, its session was told that origin has no branch for the package and that nothing was pushed, and to start from the plan. It is now told that this is not known, and to fetch before it starts. "Origin has no branch" is said only if origin answered that.
 - **"Could not look" is not "not there"** in other places either: the line `Checked on <peer>: …` no longer says that there is no branch, that commits are not pushed, or nothing about changed files, if git could not read them. A session is no longer told that its machine has no clone of the project if one of the registered clones could not be read, and `agora project list` says which. `agora memory` no longer calls a damaged memory empty, and `agora setup` makes no new identity if `state.json` is there and cannot be read.
 - A git that hangs, for example because a clone is on a drive that does not answer, no longer stops the whole daemon when a package is reported or taken over, when a room is joined or opened, or when `agora project` looks at the clones. It is given up after 20 seconds, and the report says so.

@@ -30,6 +30,8 @@ While a room runs:
 | `agora cancel <room>` | close the room without the work; on a machine a package or a task waits on: refuse it |
 | `agora discuss … --work-minutes N --work-tokens N` | minutes one package may take (60); tokens of the work phase after which no further package starts |
 
+After a work phase each clone, also the one you started the room in, is still on its `agora/…` branch. Switch back before you go on. A package that is done within 30 seconds shows no commits in `agora watch`.
+
 The shared memory and what happened:
 
 | Command | |

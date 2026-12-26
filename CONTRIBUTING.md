@@ -21,6 +21,7 @@ tests/e2e-local.sh             # network: join, approval, reconnect, revoke
 tests/e2e-rooms.sh             # rooms, budgets, work phase, takeover
 tests/e2e-memory.sh            # shared memory
 tests/e2e-everyday.sh          # ask, delegate, review, peers, late joiners, lost peers
+tests/e2e-stop.sh              # agora panic, agora stop, a killed daemon: what ends, and who is told
 tests/e2e-harness.sh           # harness profiles: other model services, other agents (needs python3)
 tests/e2e-security.sh          # control port, file permissions, limited peers, block list (needs python3)
 tests/e2e-demo.sh              # agora demo: finishes, leaves nothing behind, survives Ctrl-C
@@ -29,7 +30,7 @@ tests/e2e-launcher.ps1         # the same on Windows, for both launchers, and th
 tests/check-release.sh         # no test: whether the version in plugin.json has its files on GitHub
 ```
 
-Most end-to-end scripts start two or three daemons on one machine and need network access, because the daemons find each other through iroh's public servers. They use no tokens: `tests/fake-claude.sh` stands in for Claude and answers from a script. Its switches (`FAKE_STUBBORN`, `FAKE_ASK`, `FAKE_SPLIT`, `FAKE_LIMIT`, `FAKE_DELAY`) are described at the top of the file. `tests/fake-acp.py` does the same for an agent that speaks the Agent Client Protocol.
+Most end-to-end scripts start two or three daemons on one machine and need network access, because the daemons find each other through iroh's public servers. They use no tokens: `tests/fake-claude.sh` stands in for Claude and answers from a script. Its switches (`FAKE_STUBBORN`, `FAKE_ASK`, `FAKE_SPLIT`, `FAKE_LIMIT`, `FAKE_COMMAND`, `FAKE_DELAY`) are described at the top of the file. `tests/fake-acp.py` does the same for an agent that speaks the Agent Client Protocol.
 
 To try something by hand without touching your own setup, give each daemon its own directory:
 
