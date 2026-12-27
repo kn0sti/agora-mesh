@@ -249,7 +249,7 @@ enum Cmd {
     Cancel { room: String },
     /// Follow a room's log
     Watch { room: String },
-    /// Stop all rooms and their sessions on this machine
+    /// Stop all rooms and their sessions on this machine; a room you opened here stops on the other machines too
     Panic,
     /// Stop the daemon
     Stop,

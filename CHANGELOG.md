@@ -14,7 +14,7 @@ Notes for versions before 0.6.2 are on the [releases page](https://github.com/kn
 
 ### Fixed
 
-- **What a command of a session left running ends with the session, on Linux.** A command in the background whose shell had ended was not found by `agora panic`, `agora stop` and the end of a room, and could still commit and push. Now every session has an ID of its own (`AGORA_SESSION_ID`), and all that was started with it is ended. That includes what was meant to go on, with `nohup` or in `tmux` for example, and also what you open later in a program that a session started first, such as a window in its `tmux` server: start such things yourself. On a Mac this is still not found.
+- **What a command of a session left running ends with the session, on Linux.** A command in the background whose shell had ended was not found by `agora panic`, `agora stop` and the end of a room, and could still commit and push. Now every session has an ID of its own (`AGORA_SESSION_ID`), and all that was started with it is ended. That includes what was meant to go on, with `nohup` for example. What runs in a terminal of its own, such as a window in `tmux`, is left alone, because it may be yours. On a Mac this is still not found.
 - **On Windows a session ends with everything it started.** Only the agent itself was ended, and a command that it was running went on. If the daemon dies, its sessions now end too.
 - A daemon that a command starts no longer ends when that command is stopped with Ctrl-C.
 - `agora demo` could leave a daemon running when it was interrupted while its two peers were still connecting.

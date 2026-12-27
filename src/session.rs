@@ -245,17 +245,25 @@ fn claude_command(profile: &Profile) -> Result<Command> {
 
 /// A process, its parent and its process group.
 #[cfg(unix)]
-type Process = (i32, i32, i32);
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Process {
+    pid: i32,
+    parent: i32,
+    group: i32,
+    /// The number of its controlling terminal, 0 for none. Only Linux tells it here.
+    terminal: i32,
+}
 
 /// The processes of this machine.
 #[cfg(unix)]
 fn processes() -> Vec<Process> {
-    // "4711 (a name) S 4710 4711 ...", where the name can hold anything.
+    // "4711 (a name) S 4710 4711 4711 34817 ...", where the name can hold anything.
     let stat = |dir: std::fs::DirEntry| {
         let stat = std::fs::read(dir.path().join("stat")).ok()?;
         let stat = String::from_utf8_lossy(&stat).into_owned();
         let mut rest = stat.rsplit_once(')')?.1.split_whitespace().skip(1).map(str::parse);
-        Some((dir.file_name().to_str()?.parse().ok()?, rest.next()?.ok()?, rest.next()?.ok()?))
+        let (parent, group, _session, terminal) = (rest.next()?.ok()?, rest.next()?.ok()?, rest.next()?.ok()?, rest.next()?.ok()?);
+        Some(Process { pid: dir.file_name().to_str()?.parse().ok()?, parent, group, terminal })
     };
     let found: Vec<Process> = std::fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(stat).collect();
     // A Mac has no /proc.
@@ -271,9 +279,25 @@ fn processes_from_ps() -> Vec<Process> {
     let project::Answer::Yes(out) = project::output(ps, Instant::now() + Duration::from_secs(2)) else { return vec![] };
     let line = |l: &str| {
         let mut numbers = l.split_whitespace().map(str::parse);
-        Some((numbers.next()?.ok()?, numbers.next()?.ok()?, numbers.next()?.ok()?))
+        Some(Process { pid: numbers.next()?.ok()?, parent: numbers.next()?.ok()?, group: numbers.next()?.ok()?, terminal: 0 })
     };
     String::from_utf8_lossy(&out).lines().filter_map(line).collect()
+}
+
+/// The processes that have another terminal than this daemon, and those above
+/// them. A human may be at work there, for example in a `tmux` server that a
+/// session was the first to start.
+#[cfg(unix)]
+fn with_a_terminal(all: &[Process]) -> Vec<i32> {
+    let own = all.iter().find(|p| p.pid == std::process::id() as i32).map_or(0, |p| p.terminal);
+    let mut found: Vec<i32> = all.iter().filter(|p| p.terminal != 0 && p.terminal != own).map(|p| p.pid).collect();
+    let mut next = 0;
+    while let Some(pid) = found.get(next).copied() {
+        next += 1;
+        let parent = all.iter().find(|p| p.pid == pid).map(|p| p.parent);
+        found.extend(parent.filter(|parent| !found.contains(parent)));
+    }
+    found
 }
 
 /// Whether a process was started with exactly this entry in its environment.
@@ -287,7 +311,8 @@ fn has_mark(pid: i32, mark: &str) -> bool {
 /// it. Its group alone is not enough: Claude Code gives every command a group
 /// of its own. What a command left running when it ended has another parent
 /// now, but it still has the session's `mark`. The daemon has none, and every
-/// other session has one of its own, also one that this session started.
+/// other session has one of its own, also one that this session started. What
+/// has a terminal of its own by then is left alone.
 #[cfg(unix)]
 fn end(root: i32, mark: &str) {
     unsafe extern "C" {
@@ -309,24 +334,25 @@ fn end(root: i32, mark: &str) {
         let mut next = 0;
         while let Some(parent) = found.get(next).copied() {
             next += 1;
-            for (pid, _, group) in all.iter().filter(|(pid, of, _)| *of == parent && *pid > 1) {
-                if !found.contains(pid) {
-                    send(*pid, SIGSTOP);
-                    found.push(*pid);
-                    if group == pid {
-                        groups.push(*pid);
+            for p in all.iter().filter(|p| p.parent == parent && p.pid > 1) {
+                if !found.contains(&p.pid) {
+                    send(p.pid, SIGSTOP);
+                    found.push(p.pid);
+                    if p.group == p.pid {
+                        groups.push(p.pid);
                     }
                 }
             }
         }
         // Each is stopped as soon as its mark is read, before its number can belong to another process.
-        let left = all.iter().filter(|(pid, ..)| *pid > 1 && !found.contains(pid) && has_mark(*pid, mark));
-        let left: Vec<&Process> = left.inspect(|(pid, ..)| send(*pid, SIGSTOP)).collect();
+        let spared = with_a_terminal(&all);
+        let left = all.iter().filter(|p| p.pid > 1 && !found.contains(&p.pid) && !spared.contains(&p.pid) && has_mark(p.pid, mark));
+        let left: Vec<&Process> = left.inspect(|p| send(p.pid, SIGSTOP)).collect();
         // One whose parent is among them is found in the next round, after its parent.
-        for (pid, _, group) in left.iter().filter(|(_, of, _)| !left.iter().any(|(pid, ..)| pid == of)) {
-            found.push(*pid);
-            if group == pid {
-                groups.push(*pid);
+        for p in left.iter().filter(|p| !left.iter().any(|other| other.pid == p.parent)) {
+            found.push(p.pid);
+            if p.group == p.pid {
+                groups.push(p.pid);
             }
         }
         // Twice, because a process has no environment for a moment while it becomes another program.
@@ -1042,7 +1068,7 @@ mod tests {
         let mut child = std::process::Command::new("sleep").arg("60").process_group(0).spawn().unwrap();
         let (pid, me) = (child.id() as i32, std::process::id() as i32);
         for all in [processes(), processes_from_ps()] {
-            assert!(all.contains(&(pid, me, pid)) && all.iter().any(|(pid, ..)| *pid == me), "{all:?}");
+            assert!(all.iter().any(|p| (p.pid, p.parent, p.group) == (pid, me, pid)) && all.iter().any(|p| p.pid == me), "{all:?}");
         }
         end(pid, "a mark that no process has");
         assert!(!child.wait().unwrap().success());
@@ -1117,13 +1143,15 @@ mod tests {
                 left("AGORA_SESSION_ID=${AGORA_SESSION_ID%?}", "shorter"),
                 left("env -u AGORA_SESSION_ID MY_AGORA_SESSION_ID=$AGORA_SESSION_ID", "my"),
                 left("env -u AGORA_SESSION_ID NOTE=\"it was AGORA_SESSION_ID=$AGORA_SESSION_ID\"", "note"),
+                // Like the server of a terminal program: it has no terminal itself, but gives one to what runs in it.
+                "(setsid script -qc 'exec bash -c \"for i in {1..1200}; do echo >> terminal || exit; sleep 0.05; done\"' /dev/null < /dev/null > /dev/null 2>&1 &);".into(),
                 "cat".into(),
             ]
             .concat(),
         );
         // This agent has ended itself by the time its session is dropped.
         let two = start(left("", "two"));
-        let others = ["two", "nested", "none", "longer", "shorter", "my", "note"];
+        let others = ["two", "nested", "none", "longer", "shorter", "my", "note", "terminal"];
         let all = [&["one", "one-detached"], &others[..]].concat();
         for _ in 0..200 {
             if all.iter().all(|file| !home.read(file).is_empty()) {
