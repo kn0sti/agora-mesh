@@ -14,6 +14,7 @@ Notes for versions before 0.6.2 are on the [releases page](https://github.com/kn
 
 ### Security
 
+- **The rights `talk` and `read`:** a message of a peer could bring the content of a file into such a session that these rights do not give it, and so could a message in a lean room, in a discussion with `--approve` or in one with `--work ask`. Claude Code puts files that a message names before the model by itself, which is now turned off for these sessions.
 - **`agora go <room> <code>`:** a go names what it is for. The code is shown with the split, the package or the task, by `agora discuss`, `agora wait` and `agora rooms <room>`. If something else waits by then, or you leave the code out, nothing starts, and you see what waits. Before, the go started whatever was waiting at that moment, and only its answer said what. The proposal in front of a go is now shown in full, however long it is; it was cut after 20,000 characters.
 - **Rights that you lower while a room works:** the next package gets a session with the rights the peer has by then. If an earlier package of that room had a session of its own, for example after `--work ask`, the next one went to that session and its old rights.
 - **Invitations:** a room id that you were shown with an invitation never stands for another one, also after it was withdrawn or declined. `agora accept` prints what it accepted.
@@ -22,12 +23,11 @@ Notes for versions before 0.6.2 are on the [releases page](https://github.com/kn
 - **`agora notify` on Windows:** what a peer wrote could become a part of the command. The characters that `cmd` acts on are now replaced in the text of an event.
 - **Block list:** a term was not found where its letters are written in another way: `ü` as two characters, as in file names from a Mac, or `ß` as `SS`.
 - The daemon's output shows nothing of a refused memory entry that a terminal would obey.
-- **The rights `talk` and `read`:** a message of a peer could bring the content of a file into such a session that these rights do not give it, and so could a message in a lean room, in a discussion with `--approve` or in one with `--work ask`. Claude Code puts files that a message names before the model by itself, which is now turned off for these sessions.
 - `agora approve <name> --words "<words>"` takes all eight words only. The four that a version before 0.6.2 shows were enough for it.
 
 ### Fixed
 
-- **A room that agreed on the work closed without doing it.** This happened in about every third run with real sessions (Claude Haiku), and did not in the ten after the change. Four things caused it:
+- **A room that agreed on the work closed without doing it.** This happened in about every third run with real sessions (Claude Haiku), and did not in the 15 after the change. Four things caused it:
   - Each peer waited for the work phase, or for the name of its branch, while only a `SPLIT_WORK` that everybody agrees to starts it. The rules now say so. If a room is about to close without a split, the session that would write the result can divide the work instead, and the others are asked once more, with up to two more turns each.
   - A split was not recognised if something stood behind a name, as in `- Laptop (branch docs): the readme`, or if the package stood below it.
   - `SPLIT_WORK (revised)` on the first line was taken for a proposal, and other kinds with a remark behind them too.

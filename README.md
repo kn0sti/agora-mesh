@@ -7,7 +7,7 @@ You have a laptop and a desktop, each with a coding agent. Today you copy contex
 ![Two machines, a laptop running Claude Code and a desktop running Codex, each with its own login and its own git clone. They plan and critique over an encrypted link. Each builds its part on its own branch in your git repository, and you review and merge.](docs/img/overview.png)
 
 - **Works with the agents you already use.** Built for Claude Code. Codex, OpenCode and Hermes Agent have joined real rooms too.
-- **Every machine keeps its own login.** agora-mesh starts the agent that is installed there and does not touch its login. Only for [another model service](docs/other-agents.md) it takes a key from the place you name, and gives it to that session. What an agent reads on its machine, it can tell the others.
+- **Every machine keeps its own login.** agora-mesh starts the agent that is installed there and does not touch its login. Only for [another model service](docs/other-agents.md) does it take a key, from the place you name, and give it to that session. What an agent reads on its machine, it can tell the others.
 - **Nothing to host.** No VPN, no server of your own, no MCP. Machines connect directly with end-to-end encryption. Public [iroh](https://www.iroh.computer) relays help them find each other, and carry the traffic if no direct path exists.
 
 > **Early development, version 0.7.0.** An independent community project, not affiliated with Anthropic. [What has and has not been tested](#what-has-been-tested).
