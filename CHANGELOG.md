@@ -59,12 +59,15 @@ What happens to the work is easier to follow, a machine that stops really stops 
 - A message that begins with a sentence and has its kind on a later line of its own counts as that kind. It counted as a proposal.
 - Reports on a package repeat only the first 80 characters of its title, the subject of a commit is in quotation marks, and a peer that takes a package over is told the last commits of the branch without those of the main branch. Token counts say that they include what is read from the cache.
 
-### Fixed
+### Security
 
 - **`agora panic` and `agora stop` end the commands that a session is running.** Claude Code gives each command a process group of its own, which was not killed: a command that was running could still commit and push. The same holds for every session that ends, also at the normal end of a room: what it started and did not end itself, a development server for example, ends with it. On Windows the daemon still ends only the agent itself.
+- **Limits:** if you lowered a peer's rights, or set `--work ask`, while its session was just being started and git was still looking for the clone, that session got the old ones. It now gets the new ones.
+
+### Fixed
+
 - Commands that were called at the same time while no daemon ran each started one. All but one were out of reach afterwards, also for `agora stop` and `agora panic`. A data directory now has one daemon at a time (`daemon.lock`), and a command right after `agora stop` waits until the old one is gone.
 - `agora watch` came to no end on a machine that left the room or whose daemon was stopped, and `agora wait` did not know the room. The rooms of a daemon that was killed are closed when the next one starts.
-- Limits that you set for a peer while git looks for the clone hold for the session that starts then.
 - **Takeover:** if the machine that takes a package over could not reach origin, its session was told that origin has no branch for the package and that nothing was pushed, and to start from the plan. It is now told that this is not known, and to fetch before it starts. "Origin has no branch" is said only if origin answered that.
 - **"Could not look" is not "not there"** in other places either: the line `Checked on <peer>: …` no longer says that there is no branch, that commits are not pushed, or nothing about changed files, if git could not read them. A session is no longer told that its machine has no clone of the project if one of the registered clones could not be read, and `agora project list` says which. `agora memory` no longer calls a damaged memory empty, and `agora setup` makes no new identity if `state.json` is there and cannot be read.
 - A git that hangs, for example because a clone is on a drive that does not answer, no longer stops the whole daemon when a package is reported or taken over, when a room is joined or opened, or when `agora project` looks at the clones. It is given up after 20 seconds, and the report says so.
@@ -72,7 +75,7 @@ What happens to the work is easier to follow, a machine that stops really stops 
 
 ## 0.6.2
 
-A security release, from a review of the whole code. **Update every machine**: what it protects holds on a machine once that machine runs it. 0.6.1 and 0.6.2 work together, so you can update one after the other. After the update run `agora stop` once: the old daemon goes on until then, and the new command says so. Then look at `agora status`: it lists every member and the rights it has on your machine. **Peers you revoked before the update are not remembered as revoked.** If a machine that was away has brought one back, revoke it again.
+A security release, from a review of the whole code. **Update every machine**: what it protects holds on a machine once that machine runs it. 0.6.1 and 0.6.2 work together, so you can update one after the other. After the update run `agora stop` once: the old daemon goes on until then, and the new command says so. Then look at `agora status`: it lists every member and the rights it has on your machine. **Peers you revoked before the update are not remembered as revoked.** If a machine that was away has brought one back, revoke it again. The advisory is [GHSA-f3ff-hqqw-xpq5](https://github.com/kn0sti/agora-mesh/security/advisories/GHSA-f3ff-hqqw-xpq5).
 
 ### Security
 

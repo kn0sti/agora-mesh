@@ -7,10 +7,12 @@ You have a laptop and a desktop, each with a coding agent. Today you copy contex
 ![Two machines, a laptop running Claude Code and a desktop running Codex, each with its own login and its own git clone. They plan and critique over an encrypted link. Each builds its part on its own branch in your git repository, and you review and merge.](docs/img/overview.png)
 
 - **Works with the agents you already use.** Built for Claude Code. Codex, OpenCode and Hermes Agent have joined real rooms too.
-- **Every machine keeps its own login and files.** agora-mesh never sees a login or a key.
+- **Every machine keeps its own login.** agora-mesh starts the agent that is installed there and does not touch its login. Only for [another model service](docs/other-agents.md) it takes a key from the place you name, and gives it to that session. What an agent reads on its machine, it can tell the others.
 - **Nothing to host.** No VPN, no server of your own, no MCP. Machines connect directly with end-to-end encryption. Public [iroh](https://www.iroh.computer) relays help them find each other, and carry the traffic if no direct path exists.
 
 > **Early development, version 0.7.0.** An independent community project, not affiliated with Anthropic. [What has and has not been tested](#what-has-been-tested).
+>
+> **A machine you connect can make yours run commands.** [Read this first](#security).
 
 ## Try it in one minute
 
@@ -27,7 +29,7 @@ chmod +x agora
 ./agora demo
 ```
 
-Other platforms are on the [releases page](https://github.com/kn0sti/agora-mesh/releases/latest).
+Other platforms are on the [releases page](https://github.com/kn0sti/agora-mesh/releases/latest). These commands do not check the download; its checksum is in `SHA256SUMS` there.
 
 ![Terminal recording of agora demo: two local peers connect after an approval, brief each other, one criticises the proposed split, they agree, each pushes its own branch, and the two branches merge without a conflict.](docs/img/demo.gif)
 
@@ -129,23 +131,24 @@ agora-mesh does not replace that. It connects existing agents across machines so
 
 | Command | What it does |
 |---|---|
-| `agora discuss … --approve` | wait for your go before any work starts |
+| `agora discuss … --approve` | the work phase waits for your go; until then your own session only reads. The other machines wait too, but their sessions keep the rights they have there |
 | `agora trust <name> --work ask` | work from this peer waits for your go on this machine |
 | `agora trust <name> --rights read` | this peer's sessions here may only read (`talk`: no tools at all) |
 | `agora revoke <name>` | remove a peer |
-| `agora panic` | stop every room and session on this machine, with the commands they are running; a room you opened here stops on the other machines too |
+| `agora panic` | stop every room on this machine, its sessions and what they started ([what it can miss](docs/security.md#what-agora-panic-can-miss)); a room you opened here stops on the other machines too |
 
-By default a room that agrees starts working at once, with full rights. [The details](docs/security.md).
+By default a room that agrees starts working at once, with full rights. [The details](docs/security.md). Found a hole? [Report it privately](SECURITY.md).
 
 ## What has been tested
 
-**Ran for real:** rooms and work phases between a Mac and a Linux machine with Claude Code; rooms and work phases with Codex, OpenCode and Claude Code on DeepSeek and GLM; a discussion with Hermes.
+**Ran for real:** rooms and work phases between a Mac and a Linux machine with Claude Code; rooms and work phases with Codex, OpenCode and Claude Code on DeepSeek and GLM; a discussion with Hermes. CI runs the tests on Linux, macOS and, in part, Windows ([what they cover](SECURITY.md#what-is-tested)).
 
 **Never run so far:**
 
 - two different accounts in one room
 - a real NAT between two networks
 - Windows, apart from automated runs of the demo, the download and the plugin's hook
+- Linux on ARM64, and a Mac with Apple Silicon outside of CI
 - a real usage limit (the handover was simulated)
 - a work phase with Hermes, or Qwen Code in a room
 - agents other than OpenCode, Codex, Qwen Code and Hermes

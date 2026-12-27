@@ -13,7 +13,7 @@ Installing the plugin adds the `agora` command, a skill, a hook that starts the 
 
 ## Steps
 
-1. **Check the platform.** Tested: macOS on x64 and Linux on x64. Built but untested: macOS and Linux on ARM64, Linux with musl. Windows on x64 has automated checks only: they run `agora demo`, the download from Windows PowerShell 5.1 and from Git Bash, and the hook, but no interactive session and no room with a second machine; say so to the user. On Windows, Git for Windows must be installed; the command is `agora` in Git Bash and `agora.cmd` in PowerShell and cmd.
+1. **Check the platform.** Used for real: macOS on x64 and Linux on x64. macOS on ARM64 runs all tests in CI, from a build of its own and not with the released file. Linux on ARM64 is only built, and nobody has run it that we know of. Windows on x64 has automated checks only: they run `agora demo`, the download from Windows PowerShell 5.1 and from Git Bash, and the hook, but no interactive session and no room with a second machine; say so to the user. On Windows, Git for Windows must be installed; the command is `agora` in Git Bash and `agora.cmd` in PowerShell and cmd.
 2. **Install the plugin.**
    ```
    claude plugin install agora-mesh --marketplace kn0sti/agora-mesh

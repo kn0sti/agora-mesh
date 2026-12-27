@@ -24,7 +24,7 @@ While a room runs:
 | `agora invite <room> <peer>` | bring another peer into the running room |
 | `agora discuss … --model fable` | the model every Claude session of the room uses; default is each machine's own |
 | `agora discuss … --turns N --tokens N --lean` | turns per peer; token budget; discuss without tools |
-| `agora discuss … --approve` | wait for your go once the peers agreed on a split, before anyone starts working |
+| `agora discuss … --approve` | the work phase waits for your go once the peers agreed on a split |
 | `agora go <room> <code>` | start the work as agreed, and print the split it starts; on a machine a package or a task waits on: start it. The code comes with what you are shown; without it you see what waits, and nothing starts |
 | `agora say <room> "<what to change>"` | instead of the go: send the split back to the peers |
 | `agora cancel <room>` | close the room without the work; on a machine a package or a task waits on: refuse it |

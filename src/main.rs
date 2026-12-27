@@ -124,7 +124,7 @@ enum Cmd {
         /// Harness profile for this machine's session; default: see `agora harness list`
         #[arg(long, default_value = "")]
         harness: String,
-        /// Wait for your go once the peers agreed on a split, before anyone starts working
+        /// Wait for your go once the peers agreed on a split, before the work phase starts
         #[arg(long)]
         approve: bool,
         /// Minutes one work package may take
