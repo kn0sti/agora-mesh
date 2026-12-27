@@ -2431,7 +2431,7 @@ mod peer_tests {
     #[test]
     fn an_event_is_no_command_for_cmd() {
         #[cfg(windows)]
-        for (cmd, text) in [("echo %AGORA_EVENT_TEXT%> said", "Plan & echo x> ran"), ("echo \"%AGORA_EVENT_TEXT%\"> said", "Plan\" & echo x> ran & rem \"")] {
+        for (cmd, text) in [("echo %AGORA_EVENT_TEXT%> said", "Plan & echo x> ran & rem"), ("echo \"%AGORA_EVENT_TEXT%\"> said", "Plan\" & echo x> ran & rem \"")] {
             let home = Home::new();
             let ran = |mut c: std::process::Command| {
                 c.current_dir(&home.0).status().unwrap();
