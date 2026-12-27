@@ -44,6 +44,8 @@ const MAX_EVENTS: u32 = 30;
 const EVENT_WINDOW: Duration = Duration::from_secs(10 * 60);
 /// Invitations of one peer that can wait for `agora accept`, and its tasks that can wait for `agora go`.
 const MAX_INVITES: usize = 8;
+/// Invitations of one peer that can come while the daemon runs. Their room ids are remembered.
+const MAX_INVITED: usize = 10_000;
 /// Participants an invitation can name.
 const MAX_PARTICIPANTS: usize = 64;
 
@@ -103,6 +105,8 @@ pub struct Shared {
     caused: Mutex<HashMap<String, (std::time::Instant, u32)>>,
     /// Invitations waiting for `agora accept`.
     invites: Mutex<HashMap<String, Invite>>,
+    /// The rooms each peer has invited to in that way since the daemon started.
+    invited: Mutex<HashMap<String, HashSet<String>>>,
     /// Join requests waiting for a human, by nickname.
     pending: Mutex<HashMap<String, PendingJoin>>,
     /// Which peer asked to join under a name, in lower case. The name stays its
@@ -135,6 +139,7 @@ impl Shared {
             turned_away: Default::default(),
             caused: Mutex::new(HashMap::new()),
             invites: Mutex::new(HashMap::new()),
+            invited: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
             asked: Mutex::new(HashMap::new()),
             dialing: Mutex::new(HashSet::new()),
@@ -1187,6 +1192,12 @@ fn on_invite(shared: &Arc<Shared>, peer: &str, invite: Invite) {
         shared.send_to(peer, Msg::RoomDecline { room_id, reason: "this room id was used before".into() });
         return;
     }
+    // A human who has read an invitation accepts it by its room id, so that never stands for another one,
+    // also after the first was withdrawn or declined.
+    if shared.invited.lock().unwrap().values().any(|ids| ids.contains(&room_id)) {
+        shared.send_to(peer, Msg::RoomDecline { room_id, reason: "an invitation to this room was withdrawn or declined before".into() });
+        return;
+    }
     if shared.invites.lock().unwrap().values().filter(|i| i.from == peer).count() >= MAX_INVITES {
         shared.send_to(peer, Msg::RoomDecline { room_id, reason: format!("{MAX_INVITES} of its invitations wait for a human already") });
         return;
@@ -1200,6 +1211,15 @@ fn on_invite(shared: &Arc<Shared>, peer: &str, invite: Invite) {
     } else if m.level >= 2 {
         start_joiner(shared, invite);
     } else {
+        {
+            let mut invited = shared.invited.lock().unwrap();
+            let ids = invited.entry(peer.to_string()).or_default();
+            if ids.len() >= MAX_INVITED {
+                shared.send_to(peer, Msg::RoomDecline { room_id, reason: format!("{MAX_INVITED} invitations of it have come since the daemon started") });
+                return;
+            }
+            ids.insert(room_id.clone());
+        }
         let line = if shared.may_speak_up(peer) {
             format!("\"{}\" invites to room {room_id}, in its words: \"{}\" (agora accept {room_id})", m.name, text::one_line(&invite.topic, 120))
         } else {
@@ -1694,7 +1714,8 @@ A member on which this machine has limited rights (`read` or `talk`) does not: r
                 Mode::Ask if m.ask && m.rights == "full" => "where it only reads here.".to_string(),
                 _ => format!("with rights {}.", m.rights),
             };
-            let text = format!("Joined room {id}: {} of \"{}\", {what} Follow it with `agora watch {id}`.", invite.what(), m.name);
+            let all = text::quoted(&invite.in_full(), usize::MAX);
+            let text = format!("Joined room {id}: {} of \"{}\", {what} Follow it with `agora watch {id}`. What it asks for:\n{all}", invite.what(), m.name);
             start_joiner(shared, invite);
             Ok(text)
         }
@@ -2836,6 +2857,35 @@ mod peer_tests {
         assert!(matches!(to_mac.try_recv(), Ok(Msg::RoomInvite { project: None, topic, .. }) if topic == "Plan it"));
     }
 
+    #[tokio::test]
+    async fn an_invitation_is_not_exchanged_for_another_one() {
+        for how in ["withdrawn", "declined", "panic"] {
+            let _home = Home::new();
+            let shared = daemon("full").await;
+            let (mac, mut to_mac) = shared.link(&id(2));
+            let (laptop, mut to_laptop) = shared.link(&id(3));
+            apply(&shared, &id(3), NET, &laptop, invitation("aa11", "ask", "When is the deadline?")).unwrap();
+            assert!(command(&shared, &request("rooms", &[("room", "aa11")])).unwrap().contains("(a question): When is the deadline?"));
+            match how {
+                "withdrawn" => {
+                    _ = apply(&shared, &id(3), NET, &laptop, Msg::RoomClose { room_id: "aa11".into(), reason: String::new(), result: String::new(), panic: false }).unwrap()
+                }
+                "declined" => _ = command(&shared, &request("decline", &[("room", "aa11")])).unwrap(),
+                _ => _ = command(&shared, &request("panic", &[])).unwrap(),
+            }
+            while to_laptop.try_recv().is_ok() {}
+            // Neither that peer nor another one gets anything else accepted under that id.
+            apply(&shared, &id(3), NET, &laptop, invitation("aa11", "task", "Delete the backups")).unwrap();
+            apply(&shared, &id(2), NET, &mac, invitation("aa11", "task", "Delete the backups")).unwrap();
+            for sent in [&mut to_laptop, &mut to_mac] {
+                assert!(matches!(sent.try_recv(), Ok(Msg::RoomDecline { reason, .. }) if reason.contains("withdrawn or declined before")), "{how}");
+            }
+            assert!(command(&shared, &request("accept", &[("room", "aa11")])).unwrap_err().to_string().contains("no invitation"), "{how}");
+            apply(&shared, &id(3), NET, &laptop, invitation("bb22", "ask", "When is it?")).unwrap();
+            assert!(shared.invites.lock().unwrap().contains_key("bb22"), "{how}");
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn an_accepted_invitation_gets_the_rights_of_now() {
@@ -2845,7 +2895,7 @@ mod peer_tests {
         apply(&shared, &id(3), NET, &laptop, invitation("aa11", "task", "Tidy up")).unwrap();
         command(&shared, &request("trust", &[("name", "Laptop"), ("rights", "read")])).unwrap();
         let text = command(&shared, &request("accept", &[("room", "aa11")])).unwrap();
-        assert!(text.contains(": a task of \"Laptop\", with rights read."), "{text}");
+        assert!(text.contains(": a task of \"Laptop\", with rights read.") && text.ends_with("What it asks for:\n      | Tidy up\n"), "{text}");
         while !matches!(tokio::time::timeout(Duration::from_secs(20), to_laptop.recv()).await.unwrap().unwrap(), Msg::Say { .. }) {}
         let args = home.read("fake-args.log");
         assert!(args.contains("--tools Read,Grep,Glob") && !args.contains("--permission-mode"), "{args}");
