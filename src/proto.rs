@@ -231,7 +231,7 @@ impl Capacity {
 pub fn parse_packages(text: &str, names: &[String]) -> Vec<(usize, String)> {
     let mut out = Vec::new();
     for (who, title) in text.lines().filter_map(package_line) {
-        if let Some(i) = names.iter().position(|n| n.to_lowercase() == who.to_lowercase()) {
+        if let Some(i) = names.iter().position(|n| owner(who, n).is_some()) {
             out.push((i, title.to_string()));
         }
     }
@@ -242,8 +242,16 @@ pub fn parse_packages(text: &str, names: &[String]) -> Vec<(usize, String)> {
 fn package_line(line: &str) -> Option<(&str, &str)> {
     let line = line.trim().trim_start_matches(|c: char| c == '-' || c == '*' || c == '.' || c == ')' || c.is_ascii_digit() || c == ' ');
     let (who, title) = line.split_once(':')?;
-    let (who, title) = (who.trim().trim_matches(|c| c == '*' || c == '`' || c == '"'), title.trim());
+    // "**Mac:** backend" has emphasis on both sides of the colon.
+    let (who, title) = (who.trim().trim_matches(['*', '`', '"']), title.trim().trim_start_matches("**").trim());
     (!who.is_empty() && !title.is_empty()).then_some((who, title))
+}
+
+/// The part of `who` that is this name, if it is: sessions also write "Mac
+/// (branch docs)" or "Mac (me)".
+fn owner<'a>(who: &'a str, name: &str) -> Option<&'a str> {
+    let short = who.split_once('(').map_or(who, |(before, _)| before).trim().trim_matches(['*', '`', '"']);
+    [who, short].into_iter().find(|who| who.to_lowercase() == name.to_lowercase())
 }
 
 /// A SPLIT_WORK message with other names for the owners of the packages. Each
@@ -251,7 +259,7 @@ fn package_line(line: &str) -> Option<(&str, &str)> {
 pub fn rename_owners<'a>(text: &str, names: impl Iterator<Item = (&'a str, &'a str)> + Clone) -> String {
     let line = |line: &str| {
         let who = package_line(line).map(|(who, _)| who)?;
-        let (from, to) = names.clone().find(|(from, _)| from.to_lowercase() == who.to_lowercase())?;
+        let (who, (from, to)) = names.clone().find_map(|names| Some((owner(who, names.0)?, names)))?;
         (from != to).then(|| line.replacen(who, to, 1))
     };
     text.split('\n').map(|l| line(l).unwrap_or_else(|| l.to_string())).collect::<Vec<_>>().join("\n")
@@ -280,6 +288,16 @@ pub fn parse_kind(reply: &str, default: &str, allowed: &[&str]) -> (String, Stri
     if allowed.contains(&head.as_str()) {
         let text = format!("{}\n{}", tail.trim(), rest).trim().to_string();
         return (head, text);
+    }
+    // "SPLIT_WORK (revised with #6)" and "CONSENSUS - with one note": the rest of the line belongs to the text.
+    if !default.is_empty()
+        && let Some(kind) = allowed.iter().find(|kind| {
+            let rest = first.trim_start_matches(['*', '`']).strip_prefix(**kind).map(|rest| rest.trim_start_matches(['*', '`']));
+            rest.is_some_and(|rest| rest.starts_with(' ') && rest.trim_start().starts_with(['(', '-', '–', '—']))
+        })
+    {
+        let text = reply.trim_start_matches(['*', '`'])[kind.len()..].trim_start_matches(['*', '`']).trim();
+        return (kind.to_string(), text.to_string());
     }
     let bare = |line: &str| line.trim().trim_matches(['*', '`']).to_string();
     let mut lines: Vec<&str> = reply.lines().collect();
@@ -453,6 +471,12 @@ mod tests {
         for text in ["My plan.\n## Question\nWho tests it?", "Plan.\nAnswer\nx", "Plan.\nThen send CONSENSUS", "Plan.\n| CONSENSUS", "Plan.\nPASS: x"] {
             assert_eq!(parse_kind(text, "PROPOSAL", &KINDS), ("PROPOSAL".into(), text.into()));
         }
+        // As real sessions wrote them.
+        assert_eq!(parse_kind("SPLIT_WORK (revised with #6)\n- Mac: x", "PROPOSAL", &KINDS), ("SPLIT_WORK".into(), "(revised with #6)\n- Mac: x".into()));
+        assert_eq!(parse_kind("**CONSENSUS** — with one note.", "PROPOSAL", &KINDS), ("CONSENSUS".into(), "— with one note.".into()));
+        for sentence in ["PASS the value on (as text).", "ANSWERS (all of them) are below.", "PASS-through is fine."] {
+            assert_eq!(parse_kind(sentence, "PROPOSAL", &KINDS), ("PROPOSAL".into(), sentence.into()));
+        }
         // A report has to begin with its kind.
         assert_eq!(parse_kind("Bash: git push\nDONE\nPushed.", "", &["DONE", "BLOCKED"]).0, "");
     }
@@ -463,12 +487,16 @@ mod tests {
         let text = "We split it:\n- Mac: backend API\n* **heimserver**: frontend\n2. Nobody: ignored\n- Mac:";
         assert_eq!(parse_packages(text, &names), vec![(0, "backend API".to_string()), (1, "frontend".to_string())]);
         assert!(parse_packages("no packages here", &names).is_empty());
+        // As real sessions wrote them.
+        let text = "- Mac (branch `tests/calc` from `main`): the tests\n- **Heimserver (me):** the readme\n- **Mac**: the hints\n- Macbook (new): ignored\n- (Mac): ignored";
+        assert_eq!(parse_packages(text, &names), vec![(0, "the tests".to_string()), (1, "the readme".to_string()), (0, "the hints".to_string())]);
     }
 
     #[test]
     fn a_split_goes_from_one_machine_to_another() {
         // This machine calls them Mac and Mac-2, the other one the other way round.
         let names = [("Mac", "Mac-2"), ("Mac-2", "Mac"), ("Bro", "Büro")];
+        assert_eq!(rename_owners("- Mac (branch Mac): a\n- **Mac-2 (me):** b", names.iter().copied()), "- Mac-2 (branch Mac): a\n- **Mac (me):** b");
         let text = "We split it, Mac:\n- Mac: backend for Mac\n* **mac-2**: docs\n3. Bro: tests\n- Nobody: x\n\nMac-2 agreed.";
         let there = rename_owners(text, names.iter().copied());
         assert_eq!(there, "We split it, Mac:\n- Mac-2: backend for Mac\n* **Mac**: docs\n3. Büro: tests\n- Nobody: x\n\nMac-2 agreed.");

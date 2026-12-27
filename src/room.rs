@@ -148,6 +148,42 @@ fn agreed(active: &[&Participant], last_kind: &HashMap<String, String>, proposer
         && active.iter().all(|p| said(p, "CONSENSUS") || (or_pass && said(p, "PASS")) || proposer == Some(p.id.as_str()))
 }
 
+/// Where a discussion stands.
+#[derive(Default)]
+struct Talk {
+    order: Vec<Participant>,
+    /// What each peer said last since the proposal that stands.
+    last_kind: HashMap<String, String>,
+    /// Who made the proposal that stands. Making a proposal is agreeing to it.
+    proposer: Option<String>,
+    /// Who spoke last.
+    previous: Option<String>,
+}
+
+/// Comes before `result_prompt` once in a room that closes without a split.
+const LAST_CALL: &str = "The discussion is over, and the room closes with your next message. No work phase will start by itself: only a message with SPLIT_WORK on its first line that the others agreed to starts one, and there is none. \
+If the topic asks for work to be done, not only for an answer or a plan, and the messages above show who does what, send that message now, also if you all agreed on it in other words: \
+SPLIT_WORK on the first line, then one line per package, `- <peer name>: <package>`. The others are asked once more, and then the work starts. \
+In every other case do the following. ";
+
+/// What the opener's session is asked for at the end of a room.
+fn result_prompt(reason: &str) -> &'static str {
+    // Stopped before the work: what the peers agreed on is still the result.
+    let held = reason.starts_with("a human stopped") || reason.starts_with("nobody gave the go");
+    if reason.starts_with("work") {
+        "The work phase is over. Write the result for the human who asked: per package what was done and on which branch, what is blocked or left, and how to review and merge it. \
+A line that starts with \"Checked on\" was added by that machine's daemon from git; where it and a report or an earlier message disagree, go by that line. \
+Below your text the daemon adds which files were changed on more than one branch, so say nothing about that. No kind on the first line."
+    } else if held {
+        "The room agreed on a split of the work, and the work was not started. Write the agreed plan for the human who asked: the packages, who would do which, and what was agreed about them. No kind on the first line."
+    } else if reason == "consensus" {
+        "The room reached consensus. Write the agreed result for the human who asked: complete and usable on its own. \
+The room is closed now and no work phase follows, because no split of work was agreed: if the topic asked for work, say in the first line that nothing was built. No kind on the first line."
+    } else {
+        "The room closes without consensus. Write an overview for the human who asked with three parts: agreed, disputed, and what the human has to decide. No kind on the first line."
+    }
+}
+
 /// What a peer invites to.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Mode {
@@ -411,6 +447,16 @@ const CRITIC: &str = " You are the first to answer this proposal, so you are its
 an interface the packages do not agree on, work that overlaps or is missing, an assumption nobody checked, a result that cannot be verified. \
 If you find one, reply CRITIQUE and name it and what would fix it. If you find none, reply CONSENSUS and say in one line what you checked; \
 but if the room is asked to do work and this is a PROPOSAL, which divides none, reply SPLIT_WORK with the packages.";
+
+/// Added to a turn while the split of another peer stands. Sessions that had agreed
+/// to a plan before took the split for the go, and began to work on a branch of their own.
+const SPLIT_STANDS: &str = " The split of the work above is a proposal, and nobody works yet. If you accept it, reply CONSENSUS: \
+the work then begins with a message that gives you your package and your branch. Do none of it in this turn.";
+
+/// Whether the newest proposal is a split that someone else made.
+fn split_stands(entries: &[Entry], me: &str) -> bool {
+    entries.iter().rev().find(|e| matches!(e.kind.as_str(), "PROPOSAL" | "SPLIT_WORK")).is_some_and(|e| e.kind == "SPLIT_WORK" && e.from != me)
+}
 
 /// True if the newest proposal is someone else's and nobody but its author has answered it yet.
 fn is_critic(entries: &[Entry], me: &str) -> bool {
@@ -814,13 +860,69 @@ and where relevant information can be found. This one message needs no kind on t
         let first = self.joiners[0].id.clone();
         self.publish(&self.me.clone(), "ANSWER", &text, Some(first));
 
-        // Discussion: everyone takes equal turns.
-        let mut order: Vec<Participant> = self.joiners.clone();
+        let mut order = self.joiners.clone();
         order.push(self.me.clone());
-        let mut last_kind: HashMap<String, String> = HashMap::new();
-        // Who made the proposal that stands. Making a proposal is agreeing to it.
-        let mut proposer: Option<String> = None;
-        let mut previous: Option<String> = None;
+        let mut talk = Talk { order, ..Talk::default() };
+        let mut reason = self.discuss(&mut talk).await?;
+        // Peers that agreed on everything have closed a room without work, each
+        // waiting for a work phase that only a split starts. So this session is
+        // asked for one instead of the result, once.
+        let mut result = None;
+        if matches!(reason, "nothing left to add" | "turn budget used up") || (reason == "consensus" && self.split.is_none()) {
+            let reply = self.last_turn(&format!("{LAST_CALL}{}", result_prompt(reason))).await?;
+            let (kind, text) = proto::parse_kind(&reply, "RESULT", &["SPLIT_WORK"]);
+            if kind != "SPLIT_WORK" {
+                result = Some(reply);
+            } else if self.divide(&talk.order, &text) {
+                for p in &talk.order {
+                    // Enough to object to it once and to agree to what comes of that.
+                    let left = self.budget.entry(p.id.clone()).or_default();
+                    *left = if self.limited.contains(&p.id) { 0 } else { (*left).max(2) };
+                }
+                let me = self.me.clone();
+                said(&mut talk.last_kind, &mut talk.proposer, &me.id, &kind);
+                talk.previous = Some(me.id.clone());
+                let next = self.speaker_after(&talk.order, Some(&me.id)).map(|p| p.id).filter(|id| *id != me.id);
+                self.publish(&me, &kind, &text, next);
+                reason = self.discuss(&mut talk).await?;
+            }
+        }
+
+        // If the peers agreed on a split, they now do the work.
+        let mut reason = reason.to_string();
+        if reason == "consensus"
+            && let Some(split) = self.split.clone()
+        {
+            reason = self.work_phase(split).await?;
+        }
+        let result = match result {
+            Some(result) => result,
+            None => self.last_turn(result_prompt(&reason)).await?,
+        };
+        Ok((reason, result))
+    }
+
+    /// A turn at the end of the room, for its result.
+    async fn last_turn(&mut self, ask: &str) -> Result<String> {
+        match self.own_turn(ask).await {
+            // Without capacity left there is no model to write the summary.
+            Err(e) if is_limit(&e) => Ok(self.plain_overview()),
+            reply => reply,
+        }
+    }
+
+    /// Takes the split a peer proposes. False if it names no package of a peer.
+    fn divide(&mut self, order: &[Participant], text: &str) -> bool {
+        let names: Vec<String> = order.iter().map(|p| p.name.clone()).collect();
+        let found = proto::parse_packages(text, &names);
+        self.plan = text.to_string();
+        self.split = if found.is_empty() { None } else { Some(found.into_iter().map(|(i, t)| (order[i].id.clone(), t)).collect()) };
+        self.split.is_some()
+    }
+
+    /// Everyone takes equal turns, until the peers are done. Returns why they are.
+    async fn discuss(&mut self, talk: &mut Talk) -> Result<&'static str> {
+        let Talk { order, last_kind, proposer, previous } = talk;
         let reason = loop {
             // Peers that joined late speak before the opener from now on.
             for p in std::mem::take(&mut self.arrivals) {
@@ -828,19 +930,20 @@ and where relevant information can be found. This one message needs no kind on t
             }
             // Whoever comes after the last speaker and still has turns. Going by
             // the last speaker keeps the order right when a peer joins in between.
-            let Some(speaker) = self.speaker_after(&order, previous.as_deref()) else {
+            let Some(speaker) = self.speaker_after(order, previous.as_deref()) else {
                 break "turn budget used up";
             };
             // Only one peer has turns left: it would be talking to itself.
             if previous.as_deref() == Some(speaker.id.as_str()) {
                 break "turn budget used up";
             }
-            previous = Some(speaker.id.clone());
+            *previous = Some(speaker.id.clone());
             let (kind, text) = if speaker.id == self.me.id {
                 let left = self.budget[&speaker.id];
                 // A room has one round of picking holes; a revised proposal is answered as usual.
                 let critic = if is_critic(&self.log, &self.me.id) && !self.log.iter().any(|e| e.kind == "CRITIQUE") { CRITIC } else { "" };
-                match self.own_turn(&format!("Your turn ({left} turns left).{critic}")).await {
+                let split = if split_stands(&self.log, &self.me.id) { SPLIT_STANDS } else { "" };
+                match self.own_turn(&format!("Your turn ({left} turns left).{critic}{split}")).await {
                     Ok(reply) => proto::parse_kind(&reply, "PROPOSAL", &KINDS),
                     Err(e) if is_limit(&e) => ("LIMIT".to_string(), "usage limit reached".to_string()),
                     Err(e) => return Err(e),
@@ -867,25 +970,20 @@ and where relevant information can be found. This one message needs no kind on t
                     self.limited.insert(speaker.id.clone());
                     self.budget.insert(speaker.id.clone(), 0);
                 }
-                "SPLIT_WORK" => {
-                    let names: Vec<String> = order.iter().map(|p| p.name.clone()).collect();
-                    let found = proto::parse_packages(&text, &names);
-                    self.plan = text.clone();
-                    self.split = if found.is_empty() { None } else { Some(found.into_iter().map(|(i, t)| (order[i].id.clone(), t)).collect()) };
-                }
+                "SPLIT_WORK" => _ = self.divide(order, &text),
                 "PROPOSAL" => self.split = None,
                 _ => {}
             }
-            let next = self.speaker_after(&order, Some(&speaker.id)).map(|p| p.id).filter(|id| *id != speaker.id);
-            said(&mut last_kind, &mut proposer, &speaker.id, &kind);
+            let next = self.speaker_after(order, Some(&speaker.id)).map(|p| p.id).filter(|id| *id != speaker.id);
+            said(last_kind, proposer, &speaker.id, &kind);
             let active: Vec<&Participant> = order.iter().filter(|p| !self.limited.contains(&p.id)).collect();
             let mut done = if kind == "NEED_HUMAN" {
                 Some("a human has to decide")
             } else if active.len() < 2 {
                 Some("a peer reached its usage limit")
-            } else if agreed(&active, &last_kind, proposer.as_deref(), false) {
+            } else if agreed(&active, last_kind, proposer.as_deref(), false) {
                 Some("consensus")
-            } else if agreed(&active, &last_kind, proposer.as_deref(), true) {
+            } else if agreed(&active, last_kind, proposer.as_deref(), true) {
                 Some("nothing left to add")
             } else {
                 None
@@ -896,12 +994,12 @@ and where relevant information can be found. This one message needs no kind on t
             self.publish(&speaker, &kind, &text, if done.is_some() { None } else { next });
             // NEED_HUMAN pauses the room. It goes on when a human answers and
             // closes with an overview when nobody does.
-            if kind == "NEED_HUMAN" && self.wait_human(&speaker, &text, &order).await? {
+            if kind == "NEED_HUMAN" && self.wait_human(&speaker, &text, order).await? {
                 continue;
             }
             // An agreed split waits for a human's go, if the room was opened that way.
             if done == Some("consensus") && self.work.approve && self.split.is_some() {
-                match self.wait_approval(&speaker, &order).await? {
+                match self.wait_approval(&speaker, order).await? {
                     Approval::Go => {}
                     Approval::Change => {
                         // What was agreed is open again: every peer answers the human.
@@ -916,35 +1014,7 @@ and where relevant information can be found. This one message needs no kind on t
                 break reason;
             }
         };
-
-        // If the peers agreed on a split, they now do the work.
-        let mut reason = reason.to_string();
-        if reason == "consensus"
-            && let Some(split) = self.split.clone()
-        {
-            reason = self.work_phase(split).await?;
-        }
-        // Stopped before the work: what the peers agreed on is still the result.
-        let held = reason.starts_with("a human stopped") || reason.starts_with("nobody gave the go");
-        let ask = if reason.starts_with("work") {
-            "The work phase is over. Write the result for the human who asked: per package what was done and on which branch, what is blocked or left, and how to review and merge it. \
-A line that starts with \"Checked on\" was added by that machine's daemon from git; where it and a report or an earlier message disagree, go by that line. \
-Below your text the daemon adds which files were changed on more than one branch, so say nothing about that. No kind on the first line."
-        } else if held {
-            "The room agreed on a split of the work, and the work was not started. Write the agreed plan for the human who asked: the packages, who would do which, and what was agreed about them. No kind on the first line."
-        } else if reason == "consensus" {
-            "The room reached consensus. Write the agreed result for the human who asked: complete and usable on its own. \
-The room is closed now and no work phase follows, because no split of work was agreed: if the topic asked for work, say in the first line that nothing was built. No kind on the first line."
-        } else {
-            "The room closes without consensus. Write an overview for the human who asked with three parts: agreed, disputed, and what the human has to decide. No kind on the first line."
-        };
-        let result = match self.own_turn(ask).await {
-            Ok(r) => r,
-            // Without capacity left there is no model to write the summary.
-            Err(e) if is_limit(&e) => self.plain_overview(),
-            Err(e) => return Err(e),
-        };
-        Ok((reason, result))
+        Ok(reason)
     }
 
     /// The result with what git says about files that were changed on more than one branch.
@@ -1994,7 +2064,8 @@ This answer needs no kind on the first line.{project_note}\n\nQuestion: {}",
                     )
                 } else {
                     let critic = if !criticized && is_critic(&news, &me) { CRITIC } else { "" };
-                    format!("Your turn ({my_left} turns left).{critic}")
+                    let split = if split_stands(&news, &me) { SPLIT_STANDS } else { "" };
+                    format!("Your turn ({my_left} turns left).{critic}{split}")
                 };
                 let prompt = format!("{}{}\n{ask}", memory_notes(&shared, &mut notice_idx), news.iter().map(render).collect::<Vec<_>>().join("\n"));
                 news.clear();

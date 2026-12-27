@@ -17,6 +17,7 @@
 #   FAKE_COMMAND=2   the same command is left running by a shell that has ended, while two other commands, for
 #                    20 seconds, have started the daemon of $AGORA_HOME.called, and that of $AGORA_HOME.daemon
 #                    with `agora daemon`
+#   FAKE_WAITS=1     only passes, and divides the work when the room is about to close
 #   FAKE_CRITIC=1    picks a hole whenever it is asked to be a proposal's critic
 #   FAKE_NOREPORT=1  answers a package with a tool call written as text, and reports when asked again
 #                    (after one more commit with FAKE_COMMIT=3)
@@ -51,6 +52,14 @@ while IFS= read -r line; do
   case "$line" in *"· HUMAN]"*) human=1 ;; esac
   # Says so once it has been told about a new shared-memory entry.
   case "$line" in *"[shared memory, new]"*) memory=" saw-memory-notice" ;; esac
+  # Agrees with everybody and waits for the work to begin, until the room is about to close.
+  if [ "${FAKE_WAITS:-0}" = 1 ]; then
+    case "$line" in
+      *"No work phase will start by itself"*) answer "SPLIT_WORK\\n- Mac: backend\\n- Heimserver: frontend"; continue ;;
+      *"· SPLIT_WORK"*"Your turn"*) answer "CONSENSUS\\nAgreed."; continue ;;
+      *"Your turn"*) answer "PASS\\nI wait for the name of my branch."; continue ;;
+    esac
+  fi
   case "$line" in
     *"Review this change"*)
       case "$line" in

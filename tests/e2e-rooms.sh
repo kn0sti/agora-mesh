@@ -62,6 +62,13 @@ a discuss "Argue expensively" --turns 20 --tokens 500 > "$T/out2b" 2>&1
 check "the token budget stops the room, tokens from the cache included" 'grep -q "closed: token budget used up" "$T/out2b"'
 check "it stops at the first turn over the budget (5 messages)" 'grep -q "; 5 messages;" "$T/out2b"'
 
+# 2b. Everybody agrees and waits for a work phase that nobody starts: the opener can still divide the work.
+export FAKE_WAITS=1; unset FAKE_STUBBORN; restart; unset FAKE_WAITS
+a discuss "Build it, and wait for each other" --with Heimserver --turns 1 > "$T/out2c" 2>&1
+LOG2C="$T/a/rooms/$(ls -t "$T/a/rooms" | head -1)/log.md"
+check "a room in which everybody only waits gets its work phase" 'grep -q "closed: work finished" "$T/out2c" && grep -q "#6 Mac · SPLIT_WORK · 2 left" "$LOG2C" && grep -q "#7 Heimserver · CONSENSUS · 1 left" "$LOG2C" && [ "$(grep -c " · DONE\]" "$LOG2C")" = 2 ]'
+export FAKE_STUBBORN=1
+
 # 3. A human can speak in a running room, and `agora panic` stops it.
 # Slow answers, so that the room is still running when it is stopped.
 export FAKE_DELAY=0.3; restart

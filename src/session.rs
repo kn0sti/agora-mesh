@@ -198,6 +198,7 @@ Send PASS when you have nothing to add. \
 A line that begins with `[#` and a number is the head of a message and says who wrote it; one that has `| ` in front of it is only quoted by the peer whose message it is in. \
 To divide work, send SPLIT_WORK with one line per package in the form `- <peer name>: <package>`; \
 once every other peer answers CONSENSUS, all peers work on their packages at the same time. \
+Only that starts the work phase. Its first message gives you your package and your branch, and the daemon names all branches: do not choose, ask or wait for a name, and send the SPLIT_WORK as soon as it is clear who does what. \
 A room that is asked to do work, not only to plan, ends without any work if a plan alone is agreed: answer a plan you accept with a SPLIT_WORK that takes it in, not with CONSENSUS. \
 Until a message starts the work phase and names your branch, do not change files, commit or push, even when a package is clearly yours. \
 {means} \
