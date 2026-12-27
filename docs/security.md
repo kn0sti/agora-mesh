@@ -27,6 +27,6 @@ Claude Code on Anthropic's service checks what a session does in its `auto` perm
 
 **Other users of your machine** cannot read `~/.agora`, which holds the room logs, the shared memory and your key, and cannot give the daemon commands. They can connect to its port on 127.0.0.1 and so make a command wait.
 
-**Reporting a problem:** use GitHub's private vulnerability reporting on this repository, not a public issue.
+**Reporting a problem:** privately, not in a public issue. [SECURITY.md](../SECURITY.md) says how, and what counts as a vulnerability.
 
 [Back to the README](../README.md)
