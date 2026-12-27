@@ -279,7 +279,8 @@ fn on_interrupt(homes: Vec<PathBuf>, exe: PathBuf) {
         };
         if rt.block_on(interrupted) {
             INTERRUPTED.store(true, SeqCst);
-            homes.iter().for_each(|home| end_daemon(&exe, home));
+            // Both at once: each takes a while to leave its room.
+            std::thread::scope(|both| homes.iter().for_each(|home| _ = both.spawn(|| end_daemon(&exe, home))));
             remove_workdir();
             std::process::exit(130);
         }

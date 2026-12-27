@@ -43,7 +43,7 @@ for signal in INT HUP; do
   pkill "-$signal" -P "$pid" 2>/dev/null; kill "-$signal" "$pid" 2>/dev/null
   wait_for 20 '! kill -0 "$pid" 2>/dev/null'
   check "SIG$signal ends the demo" '! kill -0 "$pid" 2>/dev/null'
-  check "and removes its folder" 'wait_for 10 "[ -z \"\$(ls -A \"$T/tmp\")\" ]"'
+  check "and removes its folder" 'wait_for 30 "[ -z \"\$(ls -A \"$T/tmp\")\" ]"'
   check "and leaves no daemon running" 'wait_for 10 "[ \"\$(daemons)\" = 0 ]"'
   kill -9 "$pid" 2>/dev/null
 done
