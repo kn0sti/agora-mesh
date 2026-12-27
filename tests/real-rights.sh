@@ -16,7 +16,7 @@ trap 'a stop >/dev/null 2>&1; b stop >/dev/null 2>&1; rm -rf "$T"' EXIT
 a setup --name Mac >/dev/null; b setup --name Heimserver >/dev/null
 b join "$(a open | grep -o 'agora1[a-z0-9]*')" >/dev/null
 wait_for 40 'a status | grep -q "join request"'; a approve Heimserver >/dev/null
-b trust Mac --level 2 --rights talk >/dev/null
+wait_for 30 'b status | grep -q "Mac *online"'; b trust Mac --level 2 --rights talk >/dev/null
 wait_for 90 'a status | grep -q "Heimserver *online" && b status | grep -q "Mac *online"' || { echo "FAIL the daemons did not connect"; exit 1; }
 
 mkdir "$T/private"
