@@ -1990,6 +1990,8 @@ This answer needs no kind on the first line.{project_note}\n\nQuestion: {}",
     let mut catch_up = invite.catch_up.clone();
     let mut plan = String::new();
     let mut work_session: Option<Session> = None;
+    // The rights that session was started with.
+    let mut work_rights = String::new();
     // Packages that wait for this machine's human, the number of the one they
     // were asked about, the one they let through, and events to look at again.
     // One is shown at a time, and nothing takes its place before it is decided.
@@ -2161,9 +2163,17 @@ This answer needs no kind on the first line.{project_note}\n\nQuestion: {}",
                 // So it does if the peer has other rights by now, and after a go: the human saw
                 // what this session is told, and the discussion session has heard other things.
                 let rights = shared.rights_of(&invite.from).unwrap_or_else(|| "talk".into());
-                if (split || has_go || rights != invite.rights) && work_session.is_none() {
+                // One that an earlier package got ends if the rights are others since.
+                let apart = split || has_go || rights != invite.rights || work_session.is_some();
+                if apart && (work_session.is_none() || rights != work_rights) {
+                    let before = work_session.take().map(|s| s.used).unwrap_or_default();
                     match Session::start(None, &work_dir, &my_name, &others, &rights, invite.model.as_deref(), cancel.clone()) {
-                        Ok(s) => work_session = Some(s),
+                        Ok(mut s) => {
+                            // What the room is told are the tokens of all sessions here so far.
+                            s.used = before;
+                            work_session = Some(s);
+                            work_rights = rights;
+                        }
                         Err(e) => {
                             // The discussion session has no tools, so it must not do the work instead.
                             let text = format!("could not start a session with tools for the work: {e}");
@@ -2818,6 +2828,21 @@ mod joiner_tests {
         room.work(1, "backend", "agora/0a1b2c3d/heimserver").await;
         assert_eq!(room.next().await.0, "DONE");
         assert!(home.read("fake-args.log").lines().last().unwrap().contains("--tools Read,Grep,Glob"));
+        // Each package after it as well, and not in the session of the one before.
+        let mut tokens = vec![];
+        for (n, rights, sessions, args) in [(2, "read", 2, "--tools Read,Grep,Glob"), (3, "full", 3, "--permission-mode auto"), (4, "read", 4, "--tools Read,Grep,Glob")] {
+            room.shared.state.lock().unwrap().networks[0].peers[0].rights = rights.into();
+            room.work(n, "docs", "agora/0a1b2c3d/heimserver").await;
+            while tokens.len() < n as usize - 1 {
+                if let Msg::Say { kind, tokens: so_far, .. } = tokio::time::timeout(Duration::from_secs(20), room.sent.recv()).await.unwrap().unwrap() {
+                    assert_eq!(kind, "DONE");
+                    tokens.push(so_far);
+                }
+            }
+            let started = home.read("fake-args.log");
+            assert!(started.lines().count() == sessions && started.lines().last().unwrap().contains(args), "{n}: {started}");
+        }
+        assert_eq!(tokens, [220, 330, 440]);
     }
 
     #[tokio::test]

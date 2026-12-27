@@ -127,7 +127,7 @@ Each machine decides for every peer what that peer may do here, with `agora appr
 
 Claude Code reads a file that a message names with `@` by itself and puts its content before the model, without a tool and without asking for a permission. For every session that is not started with full rights this is turned off (`CLAUDE_CODE_DISABLE_ATTACHMENTS`): `read`, `talk`, a lean room, and a discussion that only reads. A Claude Code that does not know this setting would go on doing it; 2.1.358 follows it, and `tests/real-rights.sh` checks that with a real session.
 
-Rights count from the next session on. An invitation that waited is accepted with the rights of that moment, and a package gets a session with the rights of the moment it starts. A session that is running keeps the ones it was started with; `agora panic` stops it.
+Rights count from the next session on. An invitation that waited is accepted with the rights of that moment, and a package gets a session with the rights of the moment it starts, also if an earlier package of the room had one with other rights: that one ends then. A session that is running keeps the ones it was started with; `agora panic` stops it.
 
 **A peer with full rights can make this machine run commands.** That is the purpose of the tool and its main risk. The warning is shown by `agora open` and `agora join`.
 
