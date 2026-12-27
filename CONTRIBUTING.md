@@ -27,7 +27,7 @@ tests/e2e-security.sh          # control port, file permissions, limited peers, 
 tests/e2e-demo.sh              # agora demo: finishes, leaves nothing behind, survives Ctrl-C
 tests/e2e-launcher.sh          # the launcher downloads, checks and refuses (needs python3)
 tests/e2e-launcher.ps1         # the same on Windows, for both launchers, and the hook (needs python and Git)
-tests/real-rights.sh           # not in CI, needs a login: what a real session without tools gets to see
+tests/real-rights.sh           # not in CI, needs a login: what a real session with limited rights gets to see
 tests/check-release.sh         # no test: whether the version in plugin.json has its files on GitHub
 ```
 
