@@ -380,15 +380,19 @@ static NOTIFY: Mutex<Option<String>> = Mutex::new(None);
 /// Runs the user's notify command for an event, without waiting for it.
 fn notify(kind: &str, text: &str) {
     let Some(cmd) = NOTIFY.lock().unwrap().clone() else { return };
-    let mut c = if cfg!(windows) { std::process::Command::new("cmd") } else { std::process::Command::new("sh") };
-    c.arg(if cfg!(windows) { "/C" } else { "-c" }).arg(cmd);
-    c.env("AGORA_EVENT_KIND", kind).env("AGORA_EVENT_TEXT", if cfg!(windows) { for_cmd(text) } else { text.to_string() });
-    c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-    if let Ok(mut child) = c.spawn() {
+    if let Ok(mut child) = notify_command(&cmd, kind, text).spawn() {
         std::thread::spawn(move || {
             let _ = child.wait();
         });
     }
+}
+
+fn notify_command(cmd: &str, kind: &str, text: &str) -> std::process::Command {
+    let mut c = if cfg!(windows) { std::process::Command::new("cmd") } else { std::process::Command::new("sh") };
+    c.arg(if cfg!(windows) { "/C" } else { "-c" }).arg(cmd);
+    c.env("AGORA_EVENT_KIND", kind).env("AGORA_EVENT_TEXT", if cfg!(windows) { for_cmd(text) } else { text.to_string() });
+    c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    c
 }
 
 /// Appends a line to events.log. `agora events` prints it; the plugin's monitor
@@ -2426,6 +2430,20 @@ mod peer_tests {
 
     #[test]
     fn an_event_is_no_command_for_cmd() {
+        #[cfg(windows)]
+        for (cmd, text) in [("echo %AGORA_EVENT_TEXT%> said", "Plan & echo x> ran"), ("echo \"%AGORA_EVENT_TEXT%\"> said", "Plan\" & echo x> ran & rem \"")] {
+            let home = Home::new();
+            let ran = |mut c: std::process::Command| {
+                c.current_dir(&home.0).status().unwrap();
+                home.0.join("ran").exists()
+            };
+            assert!(!ran(notify_command(cmd, "test", text)), "{cmd}");
+            assert!(home.read("said").contains("Plan"), "{cmd}");
+            // Without for_cmd it is one, so this test would notice.
+            let mut as_it_came = notify_command(cmd, "test", text);
+            as_it_came.env("AGORA_EVENT_TEXT", text);
+            assert!(ran(as_it_came), "{cmd}");
+        }
         assert_eq!(for_cmd("Plan (a) x\" & calc & \" 100 % done, é"), "Plan [a] x' _ calc _ ' 100 _ done, é");
         assert!(!for_cmd("a|b<c>d^e%PATH%!X!) else (calc").contains(['|', '<', '>', '^', '%', '!', '(', ')']));
     }

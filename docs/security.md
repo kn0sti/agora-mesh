@@ -17,7 +17,9 @@ Connect only machines and people you trust with a shell on your computer. Connec
 
 `--approve` does not limit the other machines. They are told to wait, and get no package before your go, but a session there with full rights could start early, on its own machine. What holds a machine back for certain is its own `agora trust <name> --work ask` or `--rights read`.
 
-**Before you accept an invitation**, look at it with `agora rooms`: it shows who sent it, whether it is a room, a question or a task, and the text. If its sender withdraws it, nothing else can come under the same room id; `agora accept` shows once more what you accepted. It is accepted with the rights the peer has at that moment, so `agora trust <name> --rights read` before `agora accept` counts.
+**Before you accept an invitation**, look at it with `agora rooms`: it shows who sent it, whether it is a room, a question or a task, and the text. If its sender withdraws it, nothing else can come under the same room id as long as the daemon runs; `agora accept` shows once more what you accepted. It is accepted with the rights the peer has at that moment, so `agora trust <name> --rights read` before `agora accept` counts.
+
+**What a session knows from the start.** Claude Code loads some files by itself when a session begins, such as your global `CLAUDE.md`. On Anthropic's service every session knows them, also one with the right `talk`, and can tell a peer about them. Keep out of them what your peers should not learn.
 
 **Some text reaches you before you accept anything.** The plugin shows events to the Claude Code session you work in: join requests, invitations, work that waits, important memory entries. From a peer with full rights they hold a short extract of its text, which your session reads. With `agora trust <name> --rights read` that text is left out.
 
@@ -41,7 +43,7 @@ A session ends with everything it started, also at the normal end of a room. Som
 - **On Linux,** what runs in a terminal of its own that is not the agent's, such as a window in `tmux`, because it may be yours. And what was started without the environment of the session.
 - **On Windows,** all of it ends, unless the system refuses to group the processes. `daemon.log` says so then.
 
-A machine with an earlier version finds less: 0.7.0 ends only the agent itself on Windows, and on no system what was left in the background.
+A machine with an earlier version finds less: 0.7.0 ends only the agent itself on Windows, and on no system what was left in the background; 0.6.2 and older do not even end a command that is running. Before 0.8.0 `agora panic` stops only the machine it is run on.
 
 **Reporting a problem:** privately, not in a public issue. [SECURITY.md](../SECURITY.md) says how, and what counts as a vulnerability.
 

@@ -28,6 +28,7 @@ What was fixed is listed under "Security" in the [changelog](CHANGELOG.md) and i
 
 - **An approved peer with full rights, the default, can run commands on your machine**, with everything your user can read and change. The same holds for whatever its agent has read, such as a web page with a prompt injection. Limit a peer with `agora trust`, or do not connect it.
 - A session with the right `read` tells the other peers what it reads. It starts in your clone of the project; whether it can read files outside of it is decided by the agent and your permission rules for that agent, not by agora-mesh.
+- Every session on Anthropic's service, also one with the right `talk`, knows what Claude Code loads when it starts, such as your global `CLAUDE.md`.
 - For agents other than Claude Code, `read` and `talk` are as strict as that agent's own read-only mode.
 - `agora discuss --approve` limits the sessions on the machine that opened the room. No package is sent to another machine before the go, but a session there that has full rights and starts early is a bug and no vulnerability: `--work ask` on that machine prevents it.
 - The block list finds the terms you named, word for word. It does not find a paraphrase or another spelling, does not cover the names of peers and branches or the id of an entry that you remove with `agora forget`, and does not look into what a session commits and pushes.
