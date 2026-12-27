@@ -59,7 +59,7 @@ On `main`, and only there, CI runs `tests/check-release.sh` as the job `released
 
 ## Reporting security problems
 
-Please do not open a public issue. Use GitHub's private vulnerability reporting on this repository.
+See [SECURITY.md](SECURITY.md).
 
 ## License
 
