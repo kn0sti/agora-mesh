@@ -2958,7 +2958,14 @@ mod joiner_tests {
             } else {
                 let (from, from_name, next) = (id(2), "Mac".into(), Some(id(1)));
                 room.opener_says(Msg::Discuss { room_id: ROOM.into(), seq: 1, from, from_name, kind: "BRIEF".into(), text: "Goal.".into(), turns_left: 0, next }).await;
-                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            // The session has started, and in the second case it has its turn.
+            let begun = if waits { "fake-args.log" } else { "fake-turns.log" };
+            for _ in 0..200 {
+                if !home.read(begun).is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
             room.gets(2, stopped_there(true));
             assert_eq!(room.closed(&home).await, OPENER_PANIC);
