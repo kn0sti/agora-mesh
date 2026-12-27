@@ -2,7 +2,9 @@
 
 Notes for versions before 0.6.2 are on the [releases page](https://github.com/kn0sti/agora-mesh/releases).
 
-## 0.8.0 (not released)
+## 0.8.0
+
+This version closes security flaws that 0.7.0 still has, see [Security](#security) below and the [advisories](https://github.com/kn0sti/agora-mesh/security/advisories). Update every machine.
 
 ### Added
 

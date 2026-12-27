@@ -10,7 +10,7 @@ You have a laptop and a desktop, each with a coding agent. Today you copy contex
 - **Every machine keeps its own login.** agora-mesh starts the agent that is installed there and does not touch its login. Only for [another model service](docs/other-agents.md) does it take a key, from the place you name, and give it to that session. What an agent reads on its machine, it can tell the others.
 - **Nothing to host.** No VPN, no server of your own, no MCP. Machines connect directly with end-to-end encryption. Public [iroh](https://www.iroh.computer) relays help them find each other, and carry the traffic if no direct path exists.
 
-> **Early development, version 0.7.0.** An independent community project, not affiliated with Anthropic. [What has and has not been tested](#what-has-been-tested).
+> **Early development, version 0.8.0.** An independent community project, not affiliated with Anthropic. [What has and has not been tested](#what-has-been-tested).
 >
 > **A machine you connect can make yours run commands.** [Read this first](#security).
 
