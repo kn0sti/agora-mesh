@@ -15,6 +15,7 @@ Notes for versions before 0.6.2 are on the [releases page](https://github.com/kn
 ### Security
 
 - **`agora discuss --approve`:** `agora go` counts for the split you were shown. If the peers have agreed on another one meanwhile, nothing starts and the new one is shown. Before, the go started whatever split was waiting at that moment, and only its answer said which.
+- **The rights `talk` and `read`:** a message of a peer could bring the content of a file into such a session that these rights do not give it, and so could a message in a lean room, in a discussion with `--approve` or in one with `--work ask`. Claude Code puts files that a message names before the model by itself, which is now turned off for these sessions.
 - `agora approve <name> --words "<words>"` takes all eight words only. The four that a version before 0.6.2 shows were enough for it.
 
 ### Fixed

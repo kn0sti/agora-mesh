@@ -412,6 +412,11 @@ impl Session {
                 // docs/measurements/2026-11-claude-code-on-another-service.md.
                 cmd.arg("--bare");
             }
+            if rights != "full" {
+                // Claude Code puts the content of a file that a message names with "@" in front of
+                // the model by itself: no tool is used for that, and no permission asked for.
+                cmd.env("CLAUDE_CODE_DISABLE_ATTACHMENTS", "1");
+            }
             // The auto mode sends its settings with every request (paths, the
             // user's permission rules, the state of the repository) and cannot
             // run its check on another service, so it is never used there.
@@ -1292,6 +1297,22 @@ mod tests {
             // All of it still counts for the budgets.
             assert_eq!((s.used.tokens, s.used.cached(), s.last_in), (220, cached, 100));
             assert!(s.stats().starts_with(&format!("2 turns, 200 input tokens (100 per turn){says}, 20 output tokens,")), "{}", s.stats());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_a_session_with_full_rights_gets_a_file_that_a_message_names() {
+        let home = crate::testing::Home::new();
+        // The profile cannot turn it on again either.
+        let toml =
+            "default = \"env\"\n[profile.env]\nkind = \"claude\"\ncommand = [\"bash\", \"-c\", \"env > env.log\"]\n[profile.env.env]\nCLAUDE_CODE_DISABLE_ATTACHMENTS = \"0\"\n";
+        std::fs::write(home.0.join("harness.toml"), toml).unwrap();
+        for (rights, set) in [("talk", "1"), ("lean", "1"), ("read", "1"), ("discuss", "1"), ("full", "0")] {
+            let mut s = Session::start(None, &home.0, "Mac", "nobody", rights, None, never()).unwrap();
+            s.child.wait().await.unwrap();
+            let env = home.read("env.log");
+            assert!(env.lines().any(|l| l == format!("CLAUDE_CODE_DISABLE_ATTACHMENTS={set}")), "{rights}: {env}");
         }
     }
 
