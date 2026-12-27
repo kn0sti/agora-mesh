@@ -43,7 +43,8 @@ command_on_b
 (cd "$T/repoA" && a discuss "Build it, and panic" --with Heimserver --turns 3 --remember none > "$T/out1" 2>&1) &
 check "a session runs a command" 'wait_for 30 "[ -s \"$T/b/command.log\" ]" && runs b'
 b panic >/dev/null
-check "agora panic ends the command too" '! runs b'
+# The answer to `agora panic` comes first, the end of the sessions right after it. On a busy Mac that took over a second.
+check "agora panic ends the command too" 'wait_for 5 "! runs b"'
 wait
 check "the room is told, and closes with that package open" 'grep -A2 "Heimserver · BLOCKED" "$T/a/rooms/$(newest a)/log.md" | grep -q "stopped by .agora panic." && grep -q "closed: work finished with open packages" "$T/out1"'
 
@@ -129,7 +130,7 @@ if [ "$(uname)" = Linux ]; then
   CALLED="$(pid b.called)"; DAEMON="$(pid b.daemon)"
   check "neither daemon has the ID of the session" '! grep -qz "^AGORA_SESSION_ID=" "/proc/$CALLED/environ" "/proc/$DAEMON/environ"'
   b panic >/dev/null
-  check "agora panic ends what the command left" '! runs b'
+  check "agora panic ends what the command left" 'wait_for 5 "! runs b"'
   check "the daemons go on" 'kill -0 "$CALLED" && kill -0 "$DAEMON"'
   wait
 fi
