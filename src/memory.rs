@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use anyhow::{Result, anyhow, bail};
+use icu_normalizer::ComposingNormalizerBorrowed;
 use iroh::{EndpointId, SecretKey, Signature};
 use serde::{Deserialize, Serialize};
 
@@ -334,14 +335,21 @@ pub fn mirror_dir(mirror: &str, network: &str) -> PathBuf {
 }
 
 /// The text as terms are looked for in it: lower case, without characters
-/// nobody sees, and any space between two words the same, a line break too.
+/// nobody sees, each letter written in one way ("ü" can be one character or
+/// two, and a Mac's file names have two), and any space between two words the
+/// same, a line break too.
 fn plain(text: &str) -> String {
+    let nfkc = ComposingNormalizerBorrowed::new_nfkc();
+    let lower = nfkc.normalize(&text::seen(text)).to_lowercase();
     let mut out = String::new();
-    for c in text::seen(text).to_lowercase().chars() {
-        if !c.is_whitespace() {
-            out.push(c);
-        } else if !out.ends_with(' ') {
-            out.push(' ');
+    for c in nfkc.normalize(&lower).chars() {
+        match c {
+            // Written in capitals they are no longer told apart from these.
+            'ß' => out.push_str("ss"),
+            'ς' => out.push('σ'),
+            c if !c.is_whitespace() => out.push(c),
+            _ if out.ends_with(' ') => {}
+            _ => out.push(' '),
         }
     }
     out
@@ -356,6 +364,7 @@ pub fn blocked<'a>(blocklist: &'a [String], text: &str) -> Option<&'a str> {
 
 /// The same for an entry of the shared memory. A deleted one has no text any
 /// more; its id has to go out, or the peers would keep what they have.
+/// `agora block add` says so.
 pub fn blocked_entry<'a>(blocklist: &'a [String], entry: &MemEntry) -> Option<&'a str> {
     let id = if entry.deleted { String::new() } else { entry.id.replace('-', " ") };
     blocked(blocklist, &format!("{}\n{}\n{id}", entry.title, entry.body))
@@ -475,6 +484,22 @@ mod tests {
         for text in ["zorvex\nrohrbau", "Zorvex \t Rohrbau", "Zorvex\r\n  Rohrbau", "Zor\u{200b}vex Rohrbau", "Zor\u{200d}vex Rohr\u{ad}bau", "Zorvex\u{fe0f}\u{a0}Rohrbau"] {
             assert_eq!(blocked(&list, text), Some("Zorvex Rohrbau"), "{text:?}");
         }
+        // However its letters are written: in capitals, with a mark of its own, or as wide ones.
+        let list = ["Müller", "Weißbach", "Οδός"].map(str::to_string).to_vec();
+        for (text, term) in [
+            ("MU\u{308}LLER", "Müller"),
+            ("MÜLLER", "Müller"),
+            ("Ｍüller", "Müller"),
+            ("WEISSBACH", "Weißbach"),
+            ("WEIẞBACH", "Weißbach"),
+            ("weissbach", "Weißbach"),
+            ("ΟΔΌΣ", "Οδός"),
+        ] {
+            assert_eq!(blocked(&list, text), Some(term), "{text:?}");
+            assert!(blocked(&[text.to_string()], term).is_some(), "{text:?}");
+        }
+        assert_eq!(blocked(&list, "Muller, Mueller, Weisbach"), None);
+        let list = vec!["Zorvex Rohrbau".to_string(), " ag ".to_string()];
         // A term with a space around it is a word of its own.
         assert_eq!((blocked(&list, "Ag"), blocked(&list, "agora")), (Some(" ag "), None));
         let mut e = entry(1);

@@ -352,12 +352,12 @@ The author shown for an entry is the name this machine knows that peer by, not w
 
 **Room results.** When a room opened here closes with a result, the result is saved as `Room <id>: <topic>` with importance normal (`agora discuss --remember high|normal|low|none`).
 
-**Block list.** `agora block add <term>` names text that must never leave this machine. It is matched word for word, without regard to case, to how much space or which line break is between two words, or to characters that leave no mark on the screen.
+**Block list.** `agora block add <term>` names text that must never leave this machine. It is matched word for word, without regard to case, to how much space or which line break is between two words, to characters that leave no mark on the screen, or to how a letter is written where Unicode has several ways (`ü` as one character or two, `ß` or `ss`). `Mueller` is another word than `Müller`.
 
 - *Memory:* `agora remember` and room results that contain a term are refused.
 - *What a human sends:* `agora ask`, `agora delegate`, `agora review` (the diff is part of the question), the topic of `agora discuss` and `agora say` are refused with the term named.
 - *The project:* its address goes along with every invitation, so a command in a repository whose address has a term is refused too. `--project none` leaves the project out.
-- *Entries that are there already,* written before the term was listed or by a peer: they are not sent any more, also not passed on. `agora block add` names them. `agora forget` always works, and a deletion says nothing about what it deletes.
+- *Entries that are there already,* written before the term was listed or by a peer: they are not sent any more, also not passed on. `agora block add` names them. `agora forget` always works. A deletion carries the id of the entry, which was made from its title, and nothing else of it; a peer that never got the entry learns the id with that, and `agora block add` says so.
 - *What a session sends:* every message to a peer passes one place in the daemon. A text with a term is replaced there by a line that says it was withheld: a contribution, a report on a package, a result, the title of a package, what a late joiner is told. The kind of the message stays, so a room goes on. The machine writes an event `withheld`.
 
 Not covered: a paraphrase, the names of peers and of branches, what a session commits and pushes, and what the model's service sees of the session's own reading.

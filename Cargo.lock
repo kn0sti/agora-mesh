@@ -47,6 +47,7 @@ dependencies = [
  "clap",
  "data-encoding",
  "dirs",
+ "icu_normalizer",
  "iroh",
  "rand",
  "serde",

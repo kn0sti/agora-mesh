@@ -494,7 +494,7 @@ fn pick_network(shared: &Shared, wanted: Option<&String>) -> Result<String> {
 
 /// Writes an entry from this machine: block list, signature, storage, replication.
 /// `id` names an existing entry; without it the id comes from the title. A
-/// deletion says nothing about what it deletes, so the block list never stops it.
+/// deletion carries the id and nothing else of the entry, and the block list never stops it.
 fn remember(shared: &Shared, network: &str, id: Option<&str>, title: &str, body: &str, importance: &str, deleted: bool) -> Result<MemEntry> {
     let (title, body) = if deleted { ("forgotten", "") } else { (title, body) };
     let (name, blocked, mirror) = {
@@ -1670,7 +1670,7 @@ A member on which this machine has limited rights (`read` or `talk`) does not: r
                     }
                     if !found.is_empty() {
                         text.push_str(&format!(
-                            "\nThe shared memory has entries with it already: {}. They no longer leave this machine, but peers that have them keep them. `agora forget <id>` removes an entry on all peers.",
+                            "\nThe shared memory has entries with it already: {}. They no longer leave this machine, but peers that have them keep them. `agora forget <id>` removes an entry on all peers. It tells them the id for that, so think of what is in the id if they may not have the entry.",
                             found.join(", ")
                         ));
                     }
