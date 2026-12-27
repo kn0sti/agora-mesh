@@ -69,6 +69,19 @@ impl MemEntry {
         self.sig = data_encoding::HEXLOWER.encode(&key.sign(&self.digest()).to_bytes());
     }
 
+    /// Refuses an entry of a peer that no daemon writes by itself: its file could not be told from one a
+    /// human wrote, or from another entry's where a file system does not tell "Deploy.md" from "deploy.md".
+    pub fn acceptable(&self) -> Result<()> {
+        // An id that was cut can end with a dash.
+        if !valid_id(&self.id) || slug(&self.id) != self.id.trim_end_matches('-') {
+            bail!("an entry has an invalid id");
+        }
+        if self.shown_title().is_empty() {
+            bail!("entry {} has no title", self.id);
+        }
+        Ok(())
+    }
+
     /// Checks that the entry was signed by the peer named as its author.
     pub fn verify(&self) -> Result<()> {
         let author: EndpointId = self.author.parse().map_err(|_| anyhow!("entry {} has an invalid author", self.id))?;

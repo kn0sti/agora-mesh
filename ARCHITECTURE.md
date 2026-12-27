@@ -346,7 +346,7 @@ A peer's private Claude memory is never read or written.
 | `normal` | listed in the index |
 | `low` | archive only |
 
-**Replication.** An entry carries a logical clock and is signed by its author with the peer key. A peer accepts an entry when the sender and the author are members of the network, the signature is valid, and (clock, author) is higher than what it has; the replaced version goes to `history/`. A clock more than a million ahead of the receiver's is refused. Accepted entries are passed on to all other connected members. When a link comes up, both sides send all their entries, which is how a peer that was offline or has just joined catches up.
+**Replication.** An entry carries a logical clock and is signed by its author with the peer key. A peer accepts an entry when the sender and the author are members of the network, the signature is valid, and (clock, author) is higher than what it has; the replaced version goes to `history/`. A clock more than a million ahead of the receiver's is refused, and so is an entry whose id is none that a daemon makes from a title (small letters, digits and single dashes) or that has no title one can see: its file could be taken for that of another entry, or for a note that a human wrote. Accepted entries are passed on to all other connected members. When a link comes up, both sides send all their entries, which is how a peer that was offline or has just joined catches up.
 
 The author shown for an entry is the name this machine knows that peer by, not what the entry says about itself.
 
@@ -366,7 +366,7 @@ Not covered: a paraphrase, the names of peers and of branches, what a session co
 
 - Outwards: new and changed entries of importance high and normal are written to `<folder>/agora/<network>/<id>.md`.
 - Inwards: the daemon looks at that folder every three seconds. A note that is new or has changed becomes an entry on all peers, written by this machine. The title is the `title` of the front matter or the file name, the importance the `importance` of the front matter or normal. A note under another name than its id is renamed to `<id>.md`, with the front matter added.
-- A note that reads back as the entry it mirrors is left alone, so entries from other peers are not imported again as changes.
+- A note that has the id of an entry as its name and reads back as that entry is left alone, so entries from other peers are not imported again as changes.
 - The block list applies: a note with a blocked term stays out of the memory. Deleting a note does not delete the entry; `agora forget <id>` does.
 
 **Events.** The daemon appends join requests, invitations, changes to the member list, paused and closed rooms, waiting work and high-importance entries to `events.log`. An event is one line. Of a peer's text it holds at most a short extract, and nothing if that peer has limited rights here, because the plugin's monitor puts events before the session a human works in. One peer can cause 30 events in ten minutes, and all peers that ask to join together as many; an event `quiet` says when more are left out. `agora events` prints the last ones, `agora events --follow` each new one as it happens. `agora notify '<command>'` runs a shell command for every event, with the event in `AGORA_EVENT_KIND` and `AGORA_EVENT_TEXT`; that is the hook for a message to a phone.

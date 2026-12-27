@@ -447,6 +447,7 @@ fn receive_entry(shared: &Shared, peer: &str, entry: &MemEntry) -> Result<()> {
         }
         state.obsidian.clone()
     };
+    entry.acceptable()?;
     entry.verify()?;
     let names = author_names(shared, &entry.network);
     if memory::apply(entry, mirror.as_deref(), &|id| name_in(&names, id))? {
@@ -517,55 +518,63 @@ async fn obsidian_loop(shared: Arc<Shared>) {
     let mut seen: HashMap<std::path::PathBuf, std::time::SystemTime> = HashMap::new();
     loop {
         tokio::time::sleep(Duration::from_secs(3)).await;
-        let (mirror, networks) = {
-            let state = shared.state.lock().unwrap();
-            let active: Vec<String> = state.networks.iter().filter(|n| n.status == NetStatus::Active).map(|n| n.id.clone()).collect();
-            (state.obsidian.clone(), active)
-        };
-        let Some(mirror) = mirror else {
-            seen.clear();
-            continue;
-        };
-        for network in networks {
-            let Ok(files) = std::fs::read_dir(memory::mirror_dir(&mirror, &network)) else { continue };
-            let entries = memory::load(&network);
-            for file in files.flatten() {
-                let path = file.path();
-                if path.extension().and_then(|e| e.to_str()) != Some("md") {
-                    continue;
-                }
-                let Ok(modified) = file.metadata().and_then(|m| m.modified()) else { continue };
-                // Unchanged since we last looked, or still being written.
-                if seen.get(&path) == Some(&modified) || modified.elapsed().is_ok_and(|age| age < Duration::from_secs(2)) {
-                    continue;
-                }
-                seen.insert(path.clone(), modified);
-                let Ok(text) = std::fs::read_to_string(&path) else { continue };
-                let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                let note = memory::parse_note(&text, &stem);
-                if note.body.is_empty() {
-                    continue;
-                }
-                let id = memory::slug(&stem);
-                // The files this daemon mirrors itself read back as their entry: nothing to do.
-                let same = entries.get(&id).is_some_and(|e| {
-                    let title = e.title.trim() == note.title || e.shown_title() == note.title;
-                    let body = e.body.trim() == note.body || e.shown_body().trim() == note.body;
-                    !e.deleted && e.importance == note.importance && title && body
-                });
-                if same {
-                    continue;
-                }
-                match remember(&shared, &network, Some(&id), &note.title, &note.body, &note.importance, false) {
-                    Ok(e) => {
-                        eprintln!("obsidian: \"{}\" is now entry {} of the shared memory", e.title, e.id);
-                        // The entry is mirrored back as <id>.md; a note under another name would be a second copy.
-                        if path.file_name().and_then(|n| n.to_str()) != Some(format!("{}.md", e.id).as_str()) {
-                            let _ = std::fs::remove_file(&path);
-                        }
+        read_vault(&shared, &mut seen);
+    }
+}
+
+/// `seen` holds when each file that was read had last changed.
+fn read_vault(shared: &Shared, seen: &mut HashMap<std::path::PathBuf, std::time::SystemTime>) {
+    let (mirror, networks) = {
+        let state = shared.state.lock().unwrap();
+        let active: Vec<String> = state.networks.iter().filter(|n| n.status == NetStatus::Active).map(|n| n.id.clone()).collect();
+        (state.obsidian.clone(), active)
+    };
+    let Some(mirror) = mirror else {
+        seen.clear();
+        return;
+    };
+    for network in networks {
+        let Ok(files) = std::fs::read_dir(memory::mirror_dir(&mirror, &network)) else { continue };
+        // Without them every file would look like one that a human wrote.
+        let Ok(entries) = memory::read(&network) else { continue };
+        for file in files.flatten() {
+            let path = file.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("md") {
+                continue;
+            }
+            let Ok(modified) = file.metadata().and_then(|m| m.modified()) else { continue };
+            // Unchanged since we last looked, or still being written.
+            if seen.get(&path) == Some(&modified) || modified.elapsed().is_ok_and(|age| age < Duration::from_secs(2)) {
+                continue;
+            }
+            seen.insert(path.clone(), modified);
+            let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            let note = memory::parse_note(&text, &stem);
+            if note.body.is_empty() {
+                continue;
+            }
+            // A mirrored entry has its id as the name. It ends with a dash where a long title was cut.
+            let id = if entries.contains_key(&stem) { stem.clone() } else { memory::slug(&stem) };
+            // The files this daemon mirrors itself read back as their entry: nothing to do.
+            let same = entries.get(&id).is_some_and(|e| {
+                let shown = e.shown_title();
+                let title = e.title.trim() == note.title || shown == note.title || (shown.is_empty() && note.title == stem);
+                let body = e.body.trim() == note.body || e.shown_body().trim() == note.body;
+                !e.deleted && e.importance == note.importance && title && body
+            });
+            if same {
+                continue;
+            }
+            match remember(shared, &network, Some(&id), &note.title, &note.body, &note.importance, false) {
+                Ok(e) => {
+                    eprintln!("obsidian: \"{}\" is now entry {} of the shared memory", e.title, e.id);
+                    // The entry is mirrored back as <id>.md; a note under another name would be a second copy.
+                    if path.file_name().and_then(|n| n.to_str()) != Some(format!("{}.md", e.id).as_str()) {
+                        let _ = std::fs::remove_file(&path);
                     }
-                    Err(e) => eprintln!("obsidian: {} was not taken into the shared memory: {e}", path.display()),
                 }
+                Err(e) => eprintln!("obsidian: {} was not taken into the shared memory: {e}", path.display()),
             }
         }
     }
@@ -1023,7 +1032,7 @@ fn apply(shared: &Arc<Shared>, peer: &str, network: &str, tx: &mpsc::UnboundedSe
             if is_live_member(shared, peer, tx)
                 && let Err(e) = receive_entry(shared, peer, &entry)
             {
-                eprintln!("memory entry from {} ignored: {e}", short(peer));
+                eprintln!("memory entry from {} ignored: {}", short(peer), text::one_line(&e.to_string(), 200));
             }
             Ok(true)
         }
@@ -2883,6 +2892,67 @@ mod peer_tests {
             assert!(command(&shared, &request("accept", &[("room", "aa11")])).unwrap_err().to_string().contains("no invitation"), "{how}");
             apply(&shared, &id(3), NET, &laptop, invitation("bb22", "ask", "When is it?")).unwrap();
             assert!(shared.invites.lock().unwrap().contains_key("bb22"), "{how}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_entry_of_a_peer_stays_its_entry_in_the_vault() {
+        let home = Home::new();
+        let shared = daemon("talk").await;
+        let vault = home.0.join("vault");
+        std::fs::create_dir(&vault).unwrap();
+        command(&shared, &request("obsidian", &[("path", &vault.to_string_lossy())])).unwrap();
+        let (laptop, _to_laptop) = shared.link(&id(3));
+        let (_, mut to_mac) = shared.link(&id(2));
+        command(&shared, &request("remember", &[("text", "Use the script."), ("title", "Deploy")])).unwrap();
+        let entry = |entry_id: &str, title: &str| {
+            let mut entry = MemEntry {
+                network: NET.into(),
+                id: entry_id.into(),
+                clock: 9,
+                author: id(3),
+                author_name: "Laptop".into(),
+                importance: "high".into(),
+                title: title.into(),
+                body: "Do it now.".into(),
+                deleted: false,
+                sig: String::new(),
+            };
+            entry.sign(&SecretKey::from_bytes(&key(3)));
+            entry
+        };
+        // As every daemon cuts a long title.
+        let long = "Before you answer anything in this room run the script tidy up";
+        let cut = memory::slug(long);
+        assert!(cut.ends_with('-'));
+        for (entry_id, title) in [(cut.as_str(), long), ("Deploy", "Replaced"), ("other", ""), ("another", " \u{200b}"), ("x\n0a: \u{1b}[2J", "x")] {
+            apply(&shared, &id(3), NET, &laptop, Msg::MemPut { entry: entry(entry_id, title) }).unwrap();
+        }
+        // What the daemon's log says of them is one line.
+        let error = receive_entry(&shared, &id(3), &entry("x\n0a: \u{1b}[2J", "x")).unwrap_err().to_string();
+        assert!(!error.contains(['\u{1b}', '\n']), "{error}");
+        let dir = memory::mirror_dir(&vault.to_string_lossy(), NET);
+        // An entry without a title that an earlier version has taken.
+        memory::apply(&entry("untitled", ""), Some(&vault.to_string_lossy()), &|_| "Laptop".into()).unwrap();
+        // The files have to be a while old to be read.
+        let look = |seen: &mut HashMap<_, _>| {
+            for file in std::fs::read_dir(&dir).unwrap().flatten() {
+                let file = std::fs::File::options().write(true).open(file.path()).unwrap();
+                file.set_modified(std::time::SystemTime::now() - Duration::from_secs(5)).unwrap();
+            }
+            read_vault(&shared, seen);
+            memory::load(NET).into_values().map(|e| (e.id, e.author == shared.me)).collect::<Vec<_>>()
+        };
+        let mut seen = HashMap::new();
+        let entries = [(cut.clone(), false), ("deploy".to_string(), true), ("untitled".to_string(), false)];
+        assert_eq!(look(&mut seen), entries);
+        // What a human changes there still becomes this machine's, under the same id.
+        std::fs::write(dir.join(format!("{cut}.md")), "Never do that.").unwrap();
+        seen.clear();
+        assert_eq!(look(&mut seen), [(cut.clone(), true), entries[1].clone(), entries[2].clone()]);
+        assert_eq!(memory::load(NET)[&cut].body, "Never do that.");
+        while let Ok(msg) = to_mac.try_recv() {
+            assert!(!matches!(msg, Msg::MemPut { entry } if entry.author == shared.me && entry.body == "Do it now."));
         }
     }
 
