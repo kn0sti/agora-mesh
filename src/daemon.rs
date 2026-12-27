@@ -361,6 +361,19 @@ impl Shared {
     }
 }
 
+/// An event as a variable that `cmd` can put into a line. It does so before it
+/// reads the line, so what would end a word or begin a command there is replaced.
+fn for_cmd(text: &str) -> String {
+    let one = |c| match c {
+        '"' => '\'',
+        '(' => '[',
+        ')' => ']',
+        '&' | '|' | '<' | '>' | '^' | '%' | '!' => '_',
+        c => c,
+    };
+    text.chars().map(one).collect()
+}
+
 /// The command of `agora notify`, if any.
 static NOTIFY: Mutex<Option<String>> = Mutex::new(None);
 
@@ -369,7 +382,7 @@ fn notify(kind: &str, text: &str) {
     let Some(cmd) = NOTIFY.lock().unwrap().clone() else { return };
     let mut c = if cfg!(windows) { std::process::Command::new("cmd") } else { std::process::Command::new("sh") };
     c.arg(if cfg!(windows) { "/C" } else { "-c" }).arg(cmd);
-    c.env("AGORA_EVENT_KIND", kind).env("AGORA_EVENT_TEXT", text);
+    c.env("AGORA_EVENT_KIND", kind).env("AGORA_EVENT_TEXT", if cfg!(windows) { for_cmd(text) } else { text.to_string() });
     c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
     if let Ok(mut child) = c.spawn() {
         std::thread::spawn(move || {
@@ -2402,6 +2415,12 @@ mod peer_tests {
         ] {
             assert!(text.contains("entries.json is damaged") && !text.contains("no entr"), "{text}");
         }
+    }
+
+    #[test]
+    fn an_event_is_no_command_for_cmd() {
+        assert_eq!(for_cmd("Plan (a) x\" & calc & \" 100 % done, é"), "Plan [a] x' _ calc _ ' 100 _ done, é");
+        assert!(!for_cmd("a|b<c>d^e%PATH%!X!) else (calc").contains(['|', '<', '>', '^', '%', '!', '(', ')']));
     }
 
     fn members(entries: &[(u8, &str)], version: u64) -> Msg {

@@ -285,13 +285,15 @@ fn processes_from_ps() -> Vec<Process> {
     String::from_utf8_lossy(&out).lines().filter_map(line).collect()
 }
 
-/// The processes that have another terminal than this daemon, and those above
-/// them. A human may be at work there, for example in a `tmux` server that a
-/// session was the first to start.
+/// The processes that have another terminal than this daemon and than `session`,
+/// the processes of a session, and those above them. A human may be at work
+/// there, for example in a `tmux` server that the session was the first to
+/// start. An agent can keep a shell of its own in a terminal; that one is no human's.
 #[cfg(unix)]
-fn with_a_terminal(all: &[Process]) -> Vec<i32> {
-    let own = all.iter().find(|p| p.pid == std::process::id() as i32).map_or(0, |p| p.terminal);
-    let mut found: Vec<i32> = all.iter().filter(|p| p.terminal != 0 && p.terminal != own).map(|p| p.pid).collect();
+fn with_a_terminal(all: &[Process], session: &[i32]) -> Vec<i32> {
+    let me = std::process::id() as i32;
+    let own: Vec<i32> = all.iter().filter(|p| p.pid == me || session.contains(&p.pid)).map(|p| p.terminal).collect();
+    let mut found: Vec<i32> = all.iter().filter(|p| p.terminal != 0 && !own.contains(&p.terminal)).map(|p| p.pid).collect();
     let mut next = 0;
     while let Some(pid) = found.get(next).copied() {
         next += 1;
@@ -346,7 +348,7 @@ fn end(root: i32, mark: &str) {
             }
         }
         // Each is stopped as soon as its mark is read, before its number can belong to another process.
-        let spared = with_a_terminal(&all);
+        let spared = with_a_terminal(&all, &found);
         let left = all.iter().filter(|p| p.pid > 1 && !found.contains(&p.pid) && !spared.contains(&p.pid) && has_mark(p.pid, mark));
         let left: Vec<&Process> = left.inspect(|p| send(p.pid, SIGSTOP)).collect();
         // One whose parent is among them is found in the next round, after its parent.
@@ -1151,6 +1153,8 @@ mod tests {
                 left("env -u AGORA_SESSION_ID NOTE=\"it was AGORA_SESSION_ID=$AGORA_SESSION_ID\"", "note"),
                 // Like the server of a terminal program: it has no terminal itself, but gives one to what runs in it.
                 "(setsid script -qc 'exec bash -c \"for i in {1..1200}; do echo >> terminal || exit; sleep 0.05; done\"' /dev/null < /dev/null > /dev/null 2>&1 &);".into(),
+                // The agent's own shell in a terminal, which has left something running, in a group of its own as an interactive shell does it.
+                "script -qc 'bash -c \"set -m; (for i in {1..1200}; do echo >> shell || exit; sleep 0.05; done) &\"; sleep 60' /dev/null < /dev/null > /dev/null 2>&1 &".into(),
                 "cat".into(),
             ]
             .concat(),
@@ -1158,7 +1162,7 @@ mod tests {
         // This agent has ended itself by the time its session is dropped.
         let two = start(left("", "two"));
         let others = ["two", "nested", "none", "longer", "shorter", "my", "note", "terminal"];
-        let all = [&["one", "one-detached"], &others[..]].concat();
+        let all = [&["one", "one-detached", "shell"], &others[..]].concat();
         for _ in 0..200 {
             if all.iter().all(|file| !home.read(file).is_empty()) {
                 break;
