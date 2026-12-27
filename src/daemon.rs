@@ -579,6 +579,13 @@ fn read_vault(shared: &Shared, seen: &mut HashMap<std::path::PathBuf, std::time:
             if same {
                 continue;
             }
+            if memory::is_old_copy(&network, &id, &text, &stem) {
+                let names = author_names(shared, &network);
+                if let Err(e) = memory::mirror_again(&network, &id, &mirror, &|a| name_in(&names, a)) {
+                    eprintln!("obsidian: {} could not be brought up to date: {e}", path.display());
+                }
+                continue;
+            }
             match remember(shared, &network, Some(&id), &note.title, &note.body, &note.importance, false) {
                 Ok(e) => {
                     eprintln!("obsidian: \"{}\" is now entry {} of the shared memory", e.title, e.id);
@@ -3008,8 +3015,19 @@ mod peer_tests {
         seen.clear();
         assert_eq!(look(&mut seen), [(cut.clone(), true), entries[1].clone(), entries[2].clone()]);
         assert_eq!(memory::load(NET)[&cut].body, "Never do that.");
+        // Changed and forgotten by their author while nothing was mirrored: what is left in the vault is no change of a human.
+        command(&shared, &request("obsidian", &[("path", "off")])).unwrap();
+        let mut newer = entry("untitled", "Now with a title");
+        (newer.clock, newer.body) = (20, "Do it later.".into());
+        newer.sign(&SecretKey::from_bytes(&key(3)));
+        apply(&shared, &id(3), NET, &laptop, Msg::MemPut { entry: newer }).unwrap();
+        command(&shared, &request("memory", &[("action", "forget"), ("id", "deploy")])).unwrap();
+        command(&shared, &request("obsidian", &[("path", &vault.to_string_lossy())])).unwrap();
+        assert_eq!(look(&mut HashMap::new())[2], ("untitled".to_string(), false));
+        assert!(memory::load(NET)["deploy"].deleted && !dir.join("deploy.md").exists());
+        assert!(std::fs::read_to_string(dir.join("untitled.md")).unwrap().contains("Do it later."));
         while let Ok(msg) = to_mac.try_recv() {
-            assert!(!matches!(msg, Msg::MemPut { entry } if entry.author == shared.me && entry.body == "Do it now."));
+            assert!(!matches!(msg, Msg::MemPut { entry } if entry.author == shared.me && entry.body.starts_with("Do it")));
         }
     }
 

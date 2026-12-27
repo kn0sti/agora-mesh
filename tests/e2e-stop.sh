@@ -25,6 +25,7 @@ a setup --name Mac >/dev/null; b setup --name Heimserver >/dev/null
 TICKET="$(a open | grep -o 'agora1[a-z0-9]*')"
 b join "$TICKET" >/dev/null
 wait_for 30 'a status | grep -q "join request"'; a approve Heimserver >/dev/null
+wait_for 30 'b status | grep -q "Mac *online"'
 b trust Mac --level 2 >/dev/null
 git init -q --bare "$T/origin.git"
 for r in repoA repoB; do

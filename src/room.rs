@@ -155,13 +155,17 @@ fn said(last_kind: &mut HashMap<String, String>, proposer: &mut Option<String>, 
 }
 
 /// Whether the peers are done with the proposal that stands: everyone
-/// answered CONSENSUS, where its author need not answer its own proposal.
-/// At least one peer has to have said CONSENSUS, so that a proposal alone
+/// answered CONSENSUS, where its author need not answer its own proposal, as
+/// long as it has only answered questions since. One that objects to it, or
+/// withdraws it, has to agree again like everyone else. At least one peer has to have said CONSENSUS, so that a proposal alone
 /// agrees nothing. With `or_pass`, PASS counts too: nobody has anything to add.
 fn agreed(active: &[&Participant], last_kind: &HashMap<String, String>, proposer: Option<&str>, or_pass: bool) -> bool {
     let said = |p: &Participant, kind: &str| last_kind.get(&p.id).is_some_and(|k| k == kind);
     active.iter().any(|p| said(p, "CONSENSUS") || (or_pass && said(p, "PASS")))
-        && active.iter().all(|p| said(p, "CONSENSUS") || (or_pass && said(p, "PASS")) || proposer == Some(p.id.as_str()))
+        && active.iter().all(|p| {
+            let stands_by_it = proposer == Some(p.id.as_str()) && ["PROPOSAL", "SPLIT_WORK", "ANSWER"].iter().any(|kind| said(p, kind));
+            said(p, "CONSENSUS") || (or_pass && said(p, "PASS")) || stands_by_it
+        })
 }
 
 /// Where a discussion stands.
@@ -3500,6 +3504,10 @@ mod tests {
         assert!(agreed(&[&a, &b], &kinds(&[("a", "PROPOSAL"), ("b", "CONSENSUS")]), Some("a"), false));
         // The same when A answered a question in between.
         assert!(agreed(&[&a, &b], &kinds(&[("a", "ANSWER"), ("b", "CONSENSUS")]), Some("a"), false));
+        // An author that withdraws it does not, nor one whose earlier word no longer counts.
+        for of_a in [&[("a", "CRITIQUE"), ("b", "CONSENSUS")][..], &[("a", "NEED_HUMAN"), ("b", "CONSENSUS")], &[("b", "CONSENSUS")]] {
+            assert!(!agreed(&[&a, &b], &kinds(of_a), Some("a"), false), "{of_a:?}");
+        }
         // A proposal alone agrees nothing, and neither does one that a peer criticised.
         assert!(!agreed(&[&a, &b], &kinds(&[("a", "PROPOSAL")]), Some("a"), false));
         assert!(!agreed(&[&a, &b], &kinds(&[("a", "PROPOSAL"), ("b", "CRITIQUE")]), Some("a"), false));

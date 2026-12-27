@@ -329,6 +329,24 @@ pub fn parse_note(text: &str, file_stem: &str) -> Note {
     Note { title, importance, body: body.trim().to_string() }
 }
 
+/// Whether a note in the vault is an earlier version of the entry `id` that this
+/// machine wrote there itself, and that nobody has touched: the vault was not
+/// mirrored to when the entry changed.
+pub fn is_old_copy(network: &str, id: &str, text: &str, file_stem: &str) -> bool {
+    let head = text.strip_prefix("---\n").and_then(|rest| rest.split_once("\n---")).map_or("", |(head, _)| head);
+    let clock = head.lines().find_map(|line| line.strip_prefix("clock:")?.trim().parse::<u64>().ok());
+    let (Some(clock), Ok(d), true) = (clock, dir(network), valid_id(id)) else { return false };
+    let old = std::fs::read_to_string(d.join("history").join(format!("{id}.{clock}.md")));
+    old.is_ok_and(|old| parse_note(&old, file_stem) == parse_note(text, file_stem))
+}
+
+/// Writes the file of an entry in the vault as it is now, or removes it if the entry was forgotten.
+pub fn mirror_again(network: &str, id: &str, mirror: &str, names: Names) -> Result<()> {
+    let _guard = STORE.lock().unwrap();
+    let entries = load_strict(network)?;
+    entries.get(id).map_or(Ok(()), |entry| write_files(&dir(network)?, &entries, entry, Some(mirror), names))
+}
+
 /// Where a network's entries are mirrored inside an Obsidian vault folder.
 pub fn mirror_dir(mirror: &str, network: &str) -> PathBuf {
     Path::new(mirror).join("agora").join(network)
