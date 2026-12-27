@@ -76,8 +76,8 @@ enum Cmd {
         /// Knowledge level 1, 2 or 3
         #[arg(long, default_value = "1")]
         level: String,
-        /// full, read or talk
-        #[arg(long, default_value = "full")]
+        /// full, read or talk; default: full, or less if it had less when it was a member here before
+        #[arg(long, default_value = "")]
         rights: String,
     },
     /// Reject a join request

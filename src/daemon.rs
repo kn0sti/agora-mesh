@@ -1492,8 +1492,8 @@ fn command(shared: &Arc<Shared>, req: &Request) -> Result<String> {
         "approve" => {
             let name = arg("name")?;
             let level: u8 = req.args.get("level").map(|s| s.parse()).transpose().map_err(|_| anyhow!("level must be 1, 2 or 3"))?.unwrap_or(1);
-            let rights = req.args.get("rights").cloned().unwrap_or_else(|| "full".into());
-            if !(1..=3).contains(&level) || !["full", "read", "talk"].contains(&rights.as_str()) {
+            let rights = req.args.get("rights").filter(|r| !r.is_empty()).cloned();
+            if !(1..=3).contains(&level) || rights.as_ref().is_some_and(|r| !["full", "read", "talk"].contains(&r.as_str())) {
                 bail!("level must be 1, 2 or 3 and rights one of full, read, talk");
             }
             let words = req.args.get("words").filter(|w| !w.trim().is_empty());
@@ -1505,12 +1505,14 @@ fn command(shared: &Arc<Shared>, req: &Request) -> Result<String> {
                 Ok(())
             };
             let Some((id, network)) = asked else {
-                return approve_again(shared, &name, level, &rights, check);
+                return approve_again(shared, &name, level, rights, check);
             };
             check(&id)?;
             let (peer, answer) = {
                 let mut state = shared.state.lock().unwrap();
-                let peer = members::approve(&mut state, &network, Member { name: name.clone(), id: id.clone(), level, rights, ask: false })?;
+                // It may be back after somebody took it out, which is no reason to allow it more than before.
+                let (had, ask) = members::had(&state, &id);
+                let peer = members::approve(&mut state, &network, Member { name: name.clone(), id: id.clone(), level, rights: rights.unwrap_or(had), ask })?;
                 state.save()?;
                 let (members, version) = members::list(&state, &shared.me, &network).ok_or_else(|| anyhow!("network is gone"))?;
                 (peer, Msg::Approve { peer_name: state.name.clone(), members, version })
@@ -1527,7 +1529,7 @@ fn command(shared: &Arc<Shared>, req: &Request) -> Result<String> {
             broadcast_members(shared, &network);
             sync_memory(shared, &id);
             let renamed = if peer.name == name { String::new() } else { format!(" Another peer has got the name \"{name}\" since it asked, so it is \"{}\" here.", peer.name) };
-            Ok(format!("Approved \"{}\" (level {}, rights {}).{renamed} Words were: {}", peer.name, peer.level, peer.rights, proto::words(&shared.me, &id)))
+            Ok(format!("Approved \"{}\" ({}).{renamed} Words were: {}", peer.name, settings(&peer), proto::words(&shared.me, &id)))
         }
         "reject" => {
             let name = arg("name")?;
@@ -1589,7 +1591,7 @@ A member on which this machine has limited rights (`read` or `talk`) does not: r
                 text = format!("\"{name}\" has level {} and rights {} on this machine.{work}", m.level, m.rights);
             }
             if shared.rooms.lock().unwrap().values().any(|r| r.from.as_ref() == Some(&id)) {
-                text.push_str(" A session it already has here keeps the rights it started with; `agora panic` stops it.");
+                text.push_str(" A session it already has here keeps the rights it started with; `agora panic` stops it. A package that starts later gets the new ones.");
             }
             state.save()?;
             Ok(text)
@@ -1757,10 +1759,16 @@ A member on which this machine has limited rights (`read` or `talk`) does not: r
     }
 }
 
+/// What a peer that was just approved may do here.
+fn settings(peer: &Member) -> String {
+    let ask = if peer.ask { ", work ask as before; `agora trust` changes it" } else { "" };
+    format!("level {}, rights {}{ask}", peer.level, peer.rights)
+}
+
 /// Approves a peer that was revoked on this machine and has not asked here: it
 /// may have joined again through another member, whose list then has it.
-fn approve_again(shared: &Arc<Shared>, name: &str, level: u8, rights: &str, check: impl Fn(&str) -> Result<()>) -> Result<String> {
-    let networks = {
+fn approve_again(shared: &Arc<Shared>, name: &str, level: u8, rights: Option<String>, check: impl Fn(&str) -> Result<()>) -> Result<String> {
+    let (networks, peer) = {
         let mut state = shared.state.lock().unwrap();
         let mut known: Vec<(String, String)> = state.former.iter().filter(|f| f.revoked && f.peer.name == name).map(|f| (f.network.clone(), f.peer.id.clone())).collect();
         if known.is_empty() {
@@ -1778,17 +1786,19 @@ fn approve_again(shared: &Arc<Shared>, name: &str, level: u8, rights: &str, chec
             state.save()?;
             return Ok(format!("\"{name}\" is no longer kept out. Its limits stay until `agora trust` changes them. Where it is no member any more, it has to ask to join."));
         }
-        for (network, id) in &known {
-            members::approve(&mut state, network, Member { name: name.to_string(), id: id.clone(), level, rights: rights.to_string(), ask: false })?;
+        let (had, ask) = members::had(&state, &id);
+        let mut peer = Member { name: name.to_string(), id, level, rights: rights.unwrap_or(had), ask };
+        for (network, _) in &known {
+            peer = members::approve(&mut state, network, peer)?;
         }
         state.save()?;
-        known.into_iter().map(|(n, _)| n).collect::<Vec<_>>()
+        (known.into_iter().map(|(n, _)| n).collect::<Vec<_>>(), peer)
     };
     for network in networks {
         broadcast_members(shared, &network);
     }
     shared.redial.notify_one();
-    Ok(format!("\"{name}\" is a member again (level {level}, rights {rights}); it was revoked on this machine. If it is no longer in the network, it has to ask to join first."))
+    Ok(format!("\"{name}\" is a member again ({}); it was revoked on this machine. If it is no longer in the network, it has to ask to join first.", settings(&peer)))
 }
 
 /// Commands that wait for something to happen in a room.
@@ -2444,6 +2454,34 @@ mod peer_tests {
         command(&shared, &request("approve", &[("name", "Laptop"), ("rights", "read")])).unwrap();
         assert_eq!(member(&shared, &id(3)).unwrap().rights, "read");
         assert_eq!(command(&shared, &request("approve", &[("name", "Laptop")])).unwrap_err().to_string(), "no join request from \"Laptop\" (see `agora status`)");
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_is_approved_again_has_the_limits_it_had() {
+        for how in ["left", "revoked", "revoked, and asks again"] {
+            for typed in ["", "full"] {
+                let _home = Home::new();
+                let shared = daemon("read").await;
+                command(&shared, &request("trust", &[("name", "Laptop"), ("work", "ask")])).unwrap();
+                let (laptop, _to_laptop) = shared.link(&id(3));
+                if how == "left" {
+                    // Its own list has this machine no more.
+                    assert!(!apply(&shared, &id(3), NET, &laptop, members(&[(3, "Laptop")], 6)).unwrap());
+                } else {
+                    command(&shared, &request("revoke", &[("name", "Laptop")])).unwrap();
+                }
+                assert!(member(&shared, &id(3)).is_none());
+                let (tx, _rx) = mpsc::unbounded_channel();
+                if how != "revoked" {
+                    ask_to_join(&shared, &id(3), "Laptop", NET, &tx, None).unwrap();
+                }
+                let text = command(&shared, &request("approve", &[("name", "Laptop"), ("rights", typed)])).unwrap();
+                let rights = if typed.is_empty() { "read" } else { typed };
+                assert!(text.contains(&format!("(level 1, rights {rights}, work ask as before; `agora trust` changes it)")), "{how}: {text}");
+                let laptop = member(&shared, &id(3)).unwrap();
+                assert_eq!((laptop.rights.as_str(), laptop.ask), (rights, true), "{how}");
+            }
+        }
     }
 
     #[tokio::test]

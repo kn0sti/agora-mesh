@@ -107,6 +107,13 @@ pub fn approve(state: &mut State, network: &str, mut peer: Member) -> Result<Mem
     Ok(peer)
 }
 
+/// The least that a peer was allowed here when it was a member before: its
+/// rights, and whether its work waits for a human. All of it if it never was one.
+pub fn had(state: &State, id: &str) -> (String, bool) {
+    let before = state.former.iter().filter(|f| f.peer.id == id);
+    before.fold(("full".to_string(), false), |(rights, ask), f| (lower(&rights, &f.peer.rights), ask || f.peer.ask))
+}
+
 /// A human on this machine lets a peer in again. It was revoked as a peer, not
 /// as a member of one network.
 pub fn lift_revocation(state: &mut State, id: &str) {

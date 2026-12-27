@@ -498,6 +498,8 @@ mod tests {
             assert_eq!(blocked(&list, text), Some(term), "{text:?}");
             assert!(blocked(&[text.to_string()], term).is_some(), "{text:?}");
         }
+        // As a part of a longer word the last letter looks different.
+        assert_eq!(blocked(&list, "ΟΔΌΣΑ"), Some("Οδός"));
         assert_eq!(blocked(&list, "Muller, Mueller, Weisbach"), None);
         let list = vec!["Zorvex Rohrbau".to_string(), " ag ".to_string()];
         // A term with a space around it is a word of its own.
