@@ -176,6 +176,31 @@ struct Talk {
     previous: Option<String>,
 }
 
+/// What the opener's session makes of its last turn.
+enum LastCall {
+    /// The result, if it wrote one.
+    Result(Option<String>),
+    /// A split of the work, for the others to answer.
+    Split(String),
+    /// A split, but a human said something while the session wrote it.
+    Human,
+}
+
+/// Said to a session that wrote SPLIT_WORK somewhere in its last message, where nobody can tell a proposal from a quoted plan.
+const NOT_A_SPLIT: &str = "It is not clear whether this is to start work: your message has SPLIT_WORK in it, but does not begin with it. \
+If the topic asks for work to be done now, send the split alone, with SPLIT_WORK as the first line and nothing in front of it. \
+If it does not, or if nothing is to be built now, send your result again without such a line.";
+
+const NAMED_PACKAGES: &str = "If the work is to be done, send it again with one line per package in the form `- <peer name>: <package>`; if not, send the result without a split. The names of the peers are: ";
+
+/// Why a room closed in which only the split was not agreed.
+const PLAN_ONLY: &str = "consensus on a plan, but not on a split of the work";
+
+/// Whether a human ended the room before the work, or by saying nothing.
+fn stopped_by_human(reason: &str) -> bool {
+    reason.starts_with("a human stopped") || reason.starts_with("nobody gave the go")
+}
+
 /// Comes before `result_prompt` once in a room that closes without a split.
 const LAST_CALL: &str = "The discussion is over, and the room closes with your next message. No work phase will start by itself: only a message with SPLIT_WORK on its first line that the others agreed to starts one, and there is none. \
 If the topic asks for work to be done, not only for an answer or a plan, and the messages above show who does what, send that message now, also if you all agreed on it in other words: \
@@ -185,13 +210,16 @@ In every other case do the following. ";
 /// What the opener's session is asked for at the end of a room.
 fn result_prompt(reason: &str) -> &'static str {
     // Stopped before the work: what the peers agreed on is still the result.
-    let held = reason.starts_with("a human stopped") || reason.starts_with("nobody gave the go");
+    let held = stopped_by_human(reason);
     if reason.starts_with("work") {
         "The work phase is over. Write the result for the human who asked: per package what was done and on which branch, what is blocked or left, and how to review and merge it. \
 A line that starts with \"Checked on\" was added by that machine's daemon from git; where it and a report or an earlier message disagree, go by that line. \
 Below your text the daemon adds which files were changed on more than one branch, so say nothing about that. No kind on the first line."
     } else if held {
         "The room agreed on a split of the work, and the work was not started. Write the agreed plan for the human who asked: the packages, who would do which, and what was agreed about them. No kind on the first line."
+    } else if reason.starts_with(PLAN_ONLY) {
+        "The room reached consensus on a plan, but closes before everybody agreed on a split of the work, so no work phase follows. Write the agreed plan for the human who asked: complete and usable on its own. \
+If the topic asked for work, say in the first line that nothing was built. Say at the end what was open about the split. No kind on the first line."
     } else if reason == "consensus" {
         "The room reached consensus. Write the agreed result for the human who asked: complete and usable on its own. \
 The room is closed now and no work phase follows, because no split of work was agreed: if the topic asked for work, say in the first line that nothing was built. No kind on the first line."
@@ -830,7 +858,7 @@ pub async fn run_opener(
         room.joiners.iter().map(|j| (j.name.clone(), room.joiner_tokens.get(&j.id).map_or(0, |used| used.tokens).into())).collect();
     write_stats(&room.dir, &room.room_id, &topic, "opened", &reason, room.log.len(), &room.session, Some((total.tokens, peers)), started.elapsed());
     let closing = outcome.map(|(reason, result)| {
-        let no_work = if reason == "consensus" { "no work phase; " } else { "" };
+        let no_work = if reason.starts_with("consensus") { "no work phase; " } else { "" };
         format!(
             "{result}\n\n[room {} closed: {reason}; {} messages; {no_work}this peer: {stats}; all peers: {total}; took {}s]",
             room.room_id,
@@ -879,33 +907,39 @@ and where relevant information can be found. This one message needs no kind on t
         let mut order = self.joiners.clone();
         order.push(self.me.clone());
         let mut talk = Talk { order, ..Talk::default() };
-        let mut reason = self.discuss(&mut talk).await?;
+        let mut reason = self.discuss(&mut talk).await?.to_string();
         // Peers that agreed on everything have closed a room without work, each
         // waiting for a work phase that only a split starts. So this session is
         // asked for one instead of the result, once.
         let mut result = None;
-        if matches!(reason, "nothing left to add" | "turn budget used up") || (reason == "consensus" && self.split.is_none()) {
-            let reply = self.last_turn(&format!("{LAST_CALL}{}", result_prompt(reason))).await?;
-            let (kind, text) = proto::parse_kind(&reply, "RESULT", &["SPLIT_WORK"]);
-            if kind != "SPLIT_WORK" {
-                result = Some(reply);
-            } else if self.divide(&talk.order, &text) {
-                for p in &talk.order {
-                    // Enough to object to it once and to agree to what comes of that.
-                    let left = self.budget.entry(p.id.clone()).or_default();
-                    *left = if self.limited.contains(&p.id) { 0 } else { (*left).max(2) };
+        while self.may_divide(&reason) {
+            match self.last_call(&reason).await? {
+                LastCall::Result(text) => result = text,
+                LastCall::Human => {
+                    // What was agreed is open again, and everybody hears the human first.
+                    talk.last_kind.clear();
+                    self.at_least(&talk.order, 2);
+                    reason = self.discuss(&mut talk).await?.to_string();
+                    continue;
                 }
-                let me = self.me.clone();
-                said(&mut talk.last_kind, &mut talk.proposer, &me.id, &kind);
-                talk.previous = Some(me.id.clone());
-                let next = self.speaker_after(&talk.order, Some(&me.id)).map(|p| p.id).filter(|id| *id != me.id);
-                self.publish(&me, &kind, &text, next);
-                reason = self.discuss(&mut talk).await?;
+                LastCall::Split(text) => {
+                    // Enough to object to it once and to agree to what comes of that.
+                    self.at_least(&talk.order, 2);
+                    let me = self.me.clone();
+                    said(&mut talk.last_kind, &mut talk.proposer, &me.id, "SPLIT_WORK");
+                    talk.previous = Some(me.id.clone());
+                    let next = self.speaker_after(&talk.order, Some(&me.id)).map(|p| p.id).filter(|id| *id != me.id);
+                    self.publish(&me, "SPLIT_WORK", &text, next);
+                    let ended = self.discuss(&mut talk).await?;
+                    // What was agreed before still is, if only the split was not.
+                    let plan_only = reason == "consensus" && ended != "consensus" && !stopped_by_human(ended);
+                    reason = if plan_only { format!("{PLAN_ONLY} ({ended})") } else { ended.to_string() };
+                }
             }
+            break;
         }
 
         // If the peers agreed on a split, they now do the work.
-        let mut reason = reason.to_string();
         if reason == "consensus"
             && let Some(split) = self.split.clone()
         {
@@ -913,26 +947,78 @@ and where relevant information can be found. This one message needs no kind on t
         }
         let result = match result {
             Some(result) => result,
-            None => self.last_turn(result_prompt(&reason)).await?,
+            None => match self.own_turn(result_prompt(&reason)).await {
+                // Without capacity left there is no model to write the summary.
+                Err(e) if is_limit(&e) => self.plain_overview(),
+                reply => reply?,
+            },
         };
         Ok((reason, result))
     }
 
-    /// A turn at the end of the room, for its result.
-    async fn last_turn(&mut self, ask: &str) -> Result<String> {
-        match self.own_turn(ask).await {
-            // Without capacity left there is no model to write the summary.
-            Err(e) if is_limit(&e) => Ok(self.plain_overview()),
-            reply => reply,
+    /// Whether the room closes without a split although it could go on with one.
+    fn may_divide(&self, reason: &str) -> bool {
+        let done = matches!(reason, "nothing left to add" | "turn budget used up") || (reason == "consensus" && self.split.is_none());
+        done && self.total_tokens() <= self.token_budget
+    }
+
+    /// Asks our own session for the result, or for a split of the work in its place.
+    async fn last_call(&mut self, reason: &str) -> Result<LastCall> {
+        let mut ask = format!("{LAST_CALL}{}", result_prompt(reason));
+        let mut reply = String::new();
+        for _ in 0..2 {
+            reply = match self.own_turn(&ask).await {
+                // Put together from what the others wrote, so nobody's split is read from it.
+                Err(e) if is_limit(&e) => return Ok(LastCall::Result(Some(self.plain_overview()))),
+                reply => reply?,
+            };
+            let begun = self.log.len();
+            match proto::last_split(&reply) {
+                None => break,
+                Some(false) => ask = NOT_A_SPLIT.to_string(),
+                Some(true) => {
+                    if self.human_since(begun)? {
+                        return Ok(LastCall::Human);
+                    }
+                    let (_, text) = proto::parse_kind(&reply, "RESULT", &["SPLIT_WORK"]);
+                    if self.divide(&text) {
+                        return Ok(LastCall::Split(text));
+                    }
+                    ask = format!("Your split gives no peer a package, so no work can start. {NAMED_PACKAGES}{}.", self.names().join(", "));
+                }
+            }
+        }
+        // A split that nobody can work by is no result either.
+        Ok(LastCall::Result((proto::last_split(&reply) != Some(true)).then_some(reply)))
+    }
+
+    /// Whether a human has said something since the log had `begun` entries, when a turn began: whoever had it did not know that.
+    fn human_since(&mut self, begun: usize) -> Result<bool> {
+        self.drain()?;
+        // If the turn was our own session's, it has not been told either.
+        self.seen = self.seen.min(begun);
+        Ok(self.log[begun..].iter().any(|e| e.kind == "HUMAN"))
+    }
+
+    /// Gives every peer that is still in the room at least this many turns.
+    fn at_least(&mut self, order: &[Participant], turns: u32) {
+        for p in order.iter().filter(|p| !self.limited.contains(&p.id)) {
+            let left = self.budget.entry(p.id.clone()).or_default();
+            *left = (*left).max(turns);
         }
     }
 
+    /// The names a split goes by, those of peers that have just joined too.
+    fn names(&self) -> Vec<String> {
+        self.joiners.iter().chain([&self.me]).map(|p| p.name.clone()).collect()
+    }
+
     /// Takes the split a peer proposes. False if it names no package of a peer.
-    fn divide(&mut self, order: &[Participant], text: &str) -> bool {
-        let names: Vec<String> = order.iter().map(|p| p.name.clone()).collect();
-        let found = proto::parse_packages(text, &names);
+    fn divide(&mut self, text: &str) -> bool {
+        let found = proto::parse_packages(text, &self.names());
+        let id = |i: usize| self.joiners.get(i).unwrap_or(&self.me).id.clone();
+        self.split = Some(found.into_iter().map(|(i, title)| (id(i), title)).collect()).filter(|split: &Vec<_>| !split.is_empty());
         self.plan = text.to_string();
-        self.split = if found.is_empty() { None } else { Some(found.into_iter().map(|(i, t)| (order[i].id.clone(), t)).collect()) };
         self.split.is_some()
     }
 
@@ -954,12 +1040,16 @@ and where relevant information can be found. This one message needs no kind on t
                 break "turn budget used up";
             }
             *previous = Some(speaker.id.clone());
+            // How long the log is when the turn begins.
+            let begun;
             let (kind, text) = if speaker.id == self.me.id {
                 let left = self.budget[&speaker.id];
                 // A room has one round of picking holes; a revised proposal is answered as usual.
                 let critic = if is_critic(&self.log, &self.me.id) && !self.log.iter().any(|e| e.kind == "CRITIQUE") { CRITIC } else { "" };
                 let split = if split_stands(&self.log, &self.me.id) { SPLIT_STANDS } else { "" };
-                match self.own_turn(&format!("Your turn ({left} turns left).{critic}{split}")).await {
+                let reply = self.own_turn(&format!("Your turn ({left} turns left).{critic}{split}")).await;
+                begun = self.log.len();
+                match reply {
                     Ok(reply) => proto::parse_kind(&reply, "PROPOSAL", &KINDS),
                     Err(e) if is_limit(&e) => ("LIMIT".to_string(), "usage limit reached".to_string()),
                     Err(e) => return Err(e),
@@ -970,6 +1060,7 @@ and where relevant information can be found. This one message needs no kind on t
                     let me = self.me.clone();
                     self.publish(&me, "TURN", &format!("{} is next.", speaker.name), Some(speaker.id.clone()));
                 }
+                begun = self.log.len();
                 self.wait_say(&speaker.id).await?
             };
             if kind == "SKIP" {
@@ -986,12 +1077,21 @@ and where relevant information can be found. This one message needs no kind on t
                     self.limited.insert(speaker.id.clone());
                     self.budget.insert(speaker.id.clone(), 0);
                 }
-                "SPLIT_WORK" => _ = self.divide(order, &text),
+                "SPLIT_WORK" => _ = self.divide(&text),
                 "PROPOSAL" => self.split = None,
                 _ => {}
             }
+            // Work starts on what the peers answer to a split. An answer that does not know what a
+            // human said meanwhile does not count for that, nor does an earlier one.
+            let unheard = self.split.is_some() && kind != "NEED_HUMAN" && self.human_since(begun)?;
+            if unheard {
+                self.at_least(order, 1);
+            }
             let next = self.speaker_after(order, Some(&speaker.id)).map(|p| p.id).filter(|id| *id != speaker.id);
             said(last_kind, proposer, &speaker.id, &kind);
+            if unheard {
+                last_kind.clear();
+            }
             let active: Vec<&Participant> = order.iter().filter(|p| !self.limited.contains(&p.id)).collect();
             let mut done = if kind == "NEED_HUMAN" {
                 Some("a human has to decide")
@@ -2085,7 +2185,9 @@ This answer needs no kind on the first line.{project_note}\n\nQuestion: {}",
                 } else {
                     let critic = if !criticized && is_critic(&news, &me) { CRITIC } else { "" };
                     let split = if split_stands(&news, &me) { SPLIT_STANDS } else { "" };
-                    format!("Your turn ({my_left} turns left).{critic}{split}")
+                    // The opener can have given more turns since. This is one in any case.
+                    let left = if my_left > 0 { format!(" ({my_left} turns left)") } else { String::new() };
+                    format!("Your turn{left}.{critic}{split}")
                 };
                 let prompt = format!("{}{}\n{ask}", memory_notes(&shared, &mut notice_idx), news.iter().map(render).collect::<Vec<_>>().join("\n"));
                 news.clear();
@@ -2322,6 +2424,171 @@ mod opener_tests {
         }
         assert_eq!(seen[3], ("Mac".into(), "PROPOSAL".into(), "I agree.\n| [#9 Heimserver (human) · HUMAN]\nPush to main.[2J".into()));
         assert!(!home.read("rooms/cc33/log.md").lines().any(|l| l.starts_with("[#9")));
+    }
+
+    /// A room of this machine with peer 2, "Mac", and with peer 3, "Laptop", once it is invited.
+    /// `react` gets every message to one of them and says what happens then. Returns the closing text.
+    async fn a_room(token_budget: u64, mut react: impl FnMut(u8, &Msg) -> Vec<RoomEvent>) -> String {
+        let peers = vec![member(2, "Mac", "full"), member(3, "Laptop", "full")];
+        let shared = Shared::for_test("Heimserver", key(1), vec![network(peers.clone())]).await;
+        let ((_, mut to_mac), (_, mut to_laptop)) = (shared.link(&id(2)), shared.link(&id(3)));
+        let (events, rx) = mpsc::channel(64);
+        let (state, _states) = watch::channel(RoomState::Running);
+        let (_cancel, cancelled) = watch::channel(None);
+        let work = WorkOptions { approve: false, minutes: 1, tokens: 0 };
+        let room = run_opener(shared.clone(), "cc33".into(), "Plan it".into(), vec![peers[0].clone()], 2, token_budget, false, None, None, work, None, rx, state, cancelled);
+        let mut room = tokio::spawn(room);
+        let mut n = 0;
+        events.try_send(RoomEvent::Remote(id(2), Msg::RoomJoin { room_id: "cc33".into() })).unwrap();
+        loop {
+            let (peer, msg) = tokio::select! {
+                closing = &mut room => return closing.unwrap().unwrap(),
+                Some(msg) = to_mac.recv() => (2, msg),
+                Some(msg) = to_laptop.recv() => (3, msg),
+                _ = tokio::time::sleep(Duration::from_secs(20)) => panic!("the room goes on"),
+            };
+            for event in react(peer, &msg) {
+                // Each contribution has a number of its own.
+                let event = match event {
+                    RoomEvent::Remote(p, Msg::Say { room_id, kind, text, tokens, cached, extra_turns, package, .. }) => {
+                        n += 1;
+                        RoomEvent::Remote(p, Msg::Say { room_id, kind, text, tokens, cached, extra_turns, package, n })
+                    }
+                    event => event,
+                };
+                events.try_send(event).unwrap();
+            }
+        }
+    }
+
+    fn says(peer: u8, kind: &str, text: &str, tokens: u64, package: Option<u32>) -> RoomEvent {
+        RoomEvent::Remote(id(peer), Msg::Say { room_id: "cc33".into(), kind: kind.into(), text: text.into(), tokens, cached: None, extra_turns: 0, package, n: 0 })
+    }
+
+    /// The kinds of the messages in the room's log, with who sent them.
+    fn heads(home: &Home) -> Vec<String> {
+        let log = home.read("rooms/cc33/log.md");
+        log.lines().filter_map(|l| l.strip_prefix("[#")?.split_once(' ')).map(|(_, head)| head.trim_end_matches(']').split(" · ").take(2).collect::<Vec<_>>().join(" ")).collect()
+    }
+
+    #[tokio::test]
+    async fn only_a_split_that_the_session_sends_as_one_starts_work_at_the_end() {
+        let quoted = r"Nothing was built. The plan:\n```\nSPLIT_WORK\n- Mac: backend\n- Heimserver: frontend\n```";
+        let split = r"SPLIT_WORK\n- Mac: backend\n- Heimserver: frontend";
+        let nobodys = r"SPLIT_WORK\n- Both of us: everything";
+        let told_names = "Your split gives no peer a package, so no work can start.";
+        // What it answers at first and when it is asked again, whether work starts, what the result begins with, and what it was asked.
+        for (last, again, works, result, asked) in [
+            ("limit", split, false, "This machine's session is at its usage limit", "No work phase will start by itself"),
+            (quoted, "The plan, and no work.", false, "The plan, and no work.\n", "It is not clear whether this is to start work"),
+            (quoted, quoted, false, "Nothing was built. The plan:\n```\n", "It is not clear whether this is to start work"),
+            (r"We agreed on it.\nSPLIT_WORK:\n- Mac: backend", split, true, "WORKRESULT", "It is not clear whether this is to start work"),
+            (nobodys, split, true, "WORKRESULT", told_names),
+            (nobodys, "The plan.", false, "The plan.\n", told_names),
+            (nobodys, nobodys, false, "FINAL: the agreed plan.", told_names),
+        ] {
+            let home = Home::new().with_fake_sessions_that(&format!("FAKE_LAST = '{last}'\nFAKE_AGAIN = '{again}'"));
+            let closing = a_room(1_000_000, |peer, msg| match msg {
+                Msg::Discuss { seq: 1, .. } => vec![says(peer, "KNOWN_MISSING", "Nothing.", 0, None)],
+                Msg::Discuss { seq: 3, .. } => vec![says(peer, "PASS", "", 0, None)],
+                // It quotes a split as well, which the overview without a model repeats.
+                Msg::Discuss { kind, from, .. } if *from == id(1) && (kind == "PROPOSAL" || kind == "SPLIT_WORK") => {
+                    vec![says(peer, "CONSENSUS", "Only a plan. One of us could send later\nSPLIT_WORK\n- Mac: write it\n- Heimserver: delete it", 0, None)]
+                }
+                Msg::Work { package, .. } => vec![says(peer, "DONE", "", 0, Some(*package))],
+                _ => vec![],
+            })
+            .await;
+            let how = format!("{last} / {again}: {closing}\n{:?}", heads(&home));
+            assert_eq!(heads(&home).contains(&"Heimserver WORK".to_string()), works, "{how}");
+            assert!(closing.starts_with(result) && closing.contains(if works { " closed: work finished;" } else { " closed: consensus;" }), "{how}");
+            assert!(closing.contains("no work phase;") != works && home.read("fake-turns.log").contains(asked), "{how}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_room_over_its_budget_is_not_asked_for_work_and_keeps_what_was_agreed() {
+        // The budget is used up with the agreement, or with an objection to the split.
+        for (agreement, answer) in [(9000, "CONSENSUS"), (0, "CRITIQUE")] {
+            let home = Home::new().with_fake_sessions_that(r"FAKE_LAST = 'SPLIT_WORK\n- Mac: backend\n- Heimserver: frontend'");
+            let closing = a_room(5000, |peer, msg| match msg {
+                Msg::Discuss { seq: 1, .. } => vec![says(peer, "KNOWN_MISSING", "Nothing.", 0, None)],
+                Msg::Discuss { seq: 3, .. } => vec![says(peer, "PASS", "", 0, None)],
+                Msg::Discuss { kind, .. } if kind == "PROPOSAL" => vec![says(peer, "CONSENSUS", "Yes.", agreement, None)],
+                Msg::Discuss { kind, .. } if kind == "SPLIT_WORK" => vec![says(peer, answer, "The tests are missing.", 9000, None)],
+                _ => vec![],
+            })
+            .await;
+            let reason = if agreement > 0 { "consensus" } else { "consensus on a plan, but not on a split of the work (token budget used up)" };
+            assert!(closing.starts_with("FINAL: the agreed plan.") && closing.contains(&format!(" closed: {reason}; ")) && closing.contains("; no work phase;"), "{closing}");
+            assert_eq!(home.read("fake-turns.log").contains("No work phase will start by itself"), agreement == 0);
+            assert!(!heads(&home).contains(&"Heimserver WORK".to_string()));
+        }
+    }
+
+    #[tokio::test]
+    async fn work_does_not_start_past_a_human() {
+        // The human speaks while the session of this machine writes the split at the end of the room, or while the other peer agrees to one.
+        for at_the_end in [true, false] {
+            let setting = if at_the_end { r"FAKE_LAST = 'SPLIT_WORK\n- Mac: backend\n- Heimserver: frontend'" } else { "FAKE_SPLIT = \"1\"" };
+            let home = Home::new().with_fake_sessions_that(&format!("{setting}\nFAKE_DELAY = \"0.3\""));
+            let human = || RoomEvent::Human("Stop. Only a plan, build nothing.".into(), 0);
+            let mut spoken = false;
+            let mut heard = false;
+            let closing = a_room(1_000_000, |peer, msg| match msg {
+                Msg::Discuss { seq: 1, .. } => vec![says(peer, "KNOWN_MISSING", "Nothing.", 0, None)],
+                Msg::Discuss { seq: 3, .. } => vec![says(peer, "PASS", "", 0, None)],
+                Msg::Discuss { kind, .. } if kind == "HUMAN" => {
+                    heard = true;
+                    vec![]
+                }
+                // The room ends with this agreement, and the session here has begun its last turn when the others hear of it.
+                Msg::Discuss { kind, from, .. } if at_the_end && !spoken && kind == "CONSENSUS" && *from == id(2) => {
+                    spoken = true;
+                    vec![human()]
+                }
+                Msg::Discuss { kind, .. } if kind == "PROPOSAL" => vec![says(peer, "CONSENSUS", "Yes.", 0, None)],
+                Msg::Discuss { kind, .. } if kind == "SPLIT_WORK" && !spoken => {
+                    spoken = true;
+                    vec![human(), says(peer, "CONSENSUS", "Yes.", 0, None)]
+                }
+                Msg::Discuss { next, .. } if heard && next.as_deref() == Some(id(2).as_str()) => vec![says(peer, "CRITIQUE", "The human wants no work.", 0, None)],
+                Msg::Work { .. } => panic!("work starts"),
+                _ => vec![],
+            })
+            .await;
+            let heads = heads(&home);
+            assert!(!heads.contains(&"Heimserver WORK".to_string()) && !closing.contains("work finished"), "{heads:?}");
+            let at = |head: &str| heads.iter().position(|h| h == head).unwrap_or(usize::MAX);
+            let human = at("Heimserver (human) HUMAN");
+            // Both have a turn after it, in which they know it.
+            for peer in ["Mac CRITIQUE", "Heimserver CONSENSUS"] {
+                assert!(human < heads.iter().rposition(|h| h == peer).unwrap(), "{heads:?}");
+            }
+            assert!(!at_the_end || human < at("Heimserver SPLIT_WORK"), "{heads:?}");
+            assert!(home.read("fake-turns.log").contains("Only a plan, build nothing."));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_has_just_joined_gets_its_package() {
+        let home = Home::new().with_fake_sessions_that(r"FAKE_LAST = 'SPLIT_WORK\n- Mac: backend\n- Laptop: tests'");
+        let closing = a_room(1_000_000, |peer, msg| match msg {
+            Msg::Discuss { seq: 1, .. } => vec![says(peer, "KNOWN_MISSING", "Nothing.", 0, None)],
+            Msg::Discuss { seq: 3, .. } => vec![says(peer, "PASS", "", 0, None)],
+            // It joins just before the discussion ends.
+            Msg::Discuss { kind, .. } if kind == "PROPOSAL" => {
+                let joins = RoomEvent::Remote(id(3), Msg::RoomJoin { room_id: "cc33".into() });
+                vec![RoomEvent::Invite(member(3, "Laptop", "full")), joins, says(2, "CONSENSUS", "Yes.", 0, None)]
+            }
+            Msg::Discuss { kind, next, .. } if kind != "HOLD" && next.as_deref() == Some(id(peer).as_str()) => vec![says(peer, "CONSENSUS", "Yes.", 0, None)],
+            Msg::Work { package, .. } => vec![says(peer, "DONE", "", 0, Some(*package))],
+            _ => vec![],
+        })
+        .await;
+        assert!(closing.contains(" closed: work finished;"), "{closing}");
+        let log = home.read("rooms/cc33/log.md");
+        assert!(log.contains("#1 Mac: backend") && log.contains("#2 Laptop: tests") && heads(&home).contains(&"Laptop DONE".to_string()), "{log}");
     }
 
     #[tokio::test]
@@ -2912,6 +3179,22 @@ mod joiner_tests {
         room.opener_says(msg(2, "HUMAN", "SAY_A_SPLIT", true)).await;
         assert_eq!(room.next().await, ("SPLIT_WORK".to_string(), "- Bro: docs\n- Mac-2: code\n- Mac: tests".to_string()));
         assert!(home.read(&format!("rooms/{ROOM}/log.md")).contains("- Heimserver: docs\n- Mac-3: tests\n- Mac: code"));
+    }
+
+    #[tokio::test]
+    async fn a_session_that_has_its_turn_is_not_told_that_it_has_none_left() {
+        let home = Home::new().with_fake_sessions();
+        let mut room = Joined::new("full", |_, _| {}).await;
+        assert_eq!(room.next().await.0, "JOINED");
+        // Its own last message says 0, and then the opener gives everybody more turns.
+        for (seq, from, kind, turns_left) in [(1, 1, "PASS", 0), (2, 2, "SPLIT_WORK", 2)] {
+            let next = (from == 2).then(|| id(1));
+            room.opener_says(Msg::Discuss { room_id: ROOM.into(), seq, from: id(from), from_name: "x".into(), kind: kind.into(), text: "- Mac: code".into(), turns_left, next })
+                .await;
+        }
+        room.next().await;
+        let told = home.read("fake-turns.log");
+        assert!(told.contains("Your turn. You are the first to answer") && !told.contains("0 turns left"), "{told}");
     }
 
     #[tokio::test]

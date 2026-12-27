@@ -228,30 +228,61 @@ impl Capacity {
 
 /// Reads the packages of a SPLIT_WORK message: one line per package in the
 /// form `- <peer name>: <package>`. Returns the index into `names` and the title.
+/// Some sessions write a name on a line of its own and the package below it.
 pub fn parse_packages(text: &str, names: &[String]) -> Vec<(usize, String)> {
+    let named = |line: &str| {
+        let (who, title) = package_line(line)?;
+        let (i, _) = owner(who, names.iter().map(String::as_str))?;
+        Some((i, title.to_string()))
+    };
+    let lines: Vec<&str> = text.lines().collect();
     let mut out = Vec::new();
-    for (who, title) in text.lines().filter_map(package_line) {
-        if let Some(i) = names.iter().position(|n| owner(who, n).is_some()) {
-            out.push((i, title.to_string()));
+    for (n, line) in lines.iter().enumerate() {
+        let Some((i, mut title)) = named(line) else { continue };
+        if title.is_empty() {
+            let below: Vec<&str> = lines[n + 1..].iter().copied().take_while(|line| named(line).is_none()).collect();
+            title = package_below(&below);
+        }
+        if !title.is_empty() {
+            out.push((i, title));
         }
     }
     out
 }
 
-/// The name and the package of a line that gives somebody one.
+/// The package under a name: its list, or the first paragraph if there is none.
+fn package_below(lines: &[&str]) -> String {
+    let item = |line: &&str| {
+        let (mark, rest) = line.trim().split_once(' ')?;
+        let number = mark.strip_suffix(['.', ')']).is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+        (number || matches!(mark, "-" | "*" | "•")).then(|| rest.trim().to_string())
+    };
+    let items: Vec<String> = lines.iter().filter_map(item).filter(|item| !item.is_empty()).collect();
+    if !items.is_empty() {
+        return items.join("; ");
+    }
+    let paragraph = lines.iter().map(|line| line.trim()).skip_while(|line| line.is_empty()).take_while(|line| !line.is_empty());
+    paragraph.collect::<Vec<_>>().join(" ")
+}
+
+/// The name and the package of a line that gives somebody one. The package is
+/// empty if nothing follows the name.
 fn package_line(line: &str) -> Option<(&str, &str)> {
     let line = line.trim().trim_start_matches(|c: char| c == '-' || c == '*' || c == '.' || c == ')' || c.is_ascii_digit() || c == ' ');
     let (who, title) = line.split_once(':')?;
     // "**Mac:** backend" has emphasis on both sides of the colon.
     let (who, title) = (who.trim().trim_matches(['*', '`', '"']), title.trim().trim_start_matches("**").trim());
-    (!who.is_empty() && !title.is_empty()).then_some((who, title))
+    (!who.is_empty()).then_some((who, title))
 }
 
-/// The part of `who` that is this name, if it is: sessions also write "Mac
-/// (branch docs)" or "Mac (me)".
-fn owner<'a>(who: &'a str, name: &str) -> Option<&'a str> {
-    let short = who.split_once('(').map_or(who, |(before, _)| before).trim().trim_matches(['*', '`', '"']);
-    [who, short].into_iter().find(|who| who.to_lowercase() == name.to_lowercase())
+/// Which of the names `who` is, and the part of it that is the name: sessions
+/// also write "Mac (branch docs)" or "Mac (me)". A name can have a bracket
+/// itself, so all of it counts first.
+fn owner<'a, 'b>(who: &'a str, names: impl Iterator<Item = &'b str> + Clone) -> Option<(usize, &'a str)> {
+    let before = |cut: Option<(&'a str, &'a str)>| cut.map_or(who, |(before, _)| before).trim().trim_matches(['*', '`', '"']);
+    [who, before(who.rsplit_once('(')), before(who.split_once('('))]
+        .into_iter()
+        .find_map(|part| names.clone().position(|name| name.to_lowercase() == part.to_lowercase()).map(|i| (i, part)))
 }
 
 /// A SPLIT_WORK message with other names for the owners of the packages. Each
@@ -259,7 +290,8 @@ fn owner<'a>(who: &'a str, name: &str) -> Option<&'a str> {
 pub fn rename_owners<'a>(text: &str, names: impl Iterator<Item = (&'a str, &'a str)> + Clone) -> String {
     let line = |line: &str| {
         let who = package_line(line).map(|(who, _)| who)?;
-        let (who, (from, to)) = names.clone().find_map(|names| Some((owner(who, names.0)?, names)))?;
+        let (i, who) = owner(who, names.clone().map(|(from, _)| from))?;
+        let (from, to) = names.clone().nth(i)?;
         (from != to).then(|| line.replacen(who, to, 1))
     };
     text.split('\n').map(|l| line(l).unwrap_or_else(|| l.to_string())).collect::<Vec<_>>().join("\n")
@@ -297,6 +329,10 @@ pub fn parse_kind(reply: &str, default: &str, allowed: &[&str]) -> (String, Stri
         })
     {
         let text = reply.trim_start_matches(['*', '`'])[kind.len()..].trim_start_matches(['*', '`']).trim();
+        // "CONSENSUS (once the tests are mine)" agrees to something else than what stands, and work could start on it.
+        if *kind == "CONSENSUS" && allowed.contains(&"CRITIQUE") && has_condition(text.lines().next().unwrap_or("")) {
+            return ("CRITIQUE".to_string(), reply.to_string());
+        }
         return (kind.to_string(), text.to_string());
     }
     let bare = |line: &str| line.trim().trim_matches(['*', '`']).to_string();
@@ -308,6 +344,27 @@ pub fn parse_kind(reply: &str, default: &str, allowed: &[&str]) -> (String, Stri
         }
         _ => (default.to_string(), reply.to_string()),
     }
+}
+
+/// Whether a remark takes back a part of what it is about.
+fn has_condition(remark: &str) -> bool {
+    let words = remark.to_lowercase().replace('\u{2019}', "'");
+    words
+        .split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .any(|word| matches!(word, "not" | "once" | "if" | "unless" | "until" | "after" | "except" | "but" | "provided" | "cannot") || word.ends_with("n't"))
+}
+
+/// Whether the last message of a room divides the work: `Some(true)` if it
+/// begins with SPLIT_WORK, `Some(false)` if that is only further down, where a
+/// result can quote a split too, or is written like a heading. Work starts on
+/// this, so it is not guessed.
+pub fn last_split(reply: &str) -> Option<bool> {
+    let marks = |line: &str| parse_kind(line, "RESULT", &["SPLIT_WORK"]).0 == "SPLIT_WORK";
+    let mut lines = reply.trim().lines();
+    if lines.next().is_some_and(|line| line.contains("SPLIT_WORK") && marks(line)) {
+        return Some(true);
+    }
+    reply.lines().any(marks).then_some(false)
 }
 
 pub async fn write_msg(send: &mut SendStream, msg: &Msg) -> Result<()> {
@@ -490,6 +547,45 @@ mod tests {
         // As real sessions wrote them.
         let text = "- Mac (branch `tests/calc` from `main`): the tests\n- **Heimserver (me):** the readme\n- **Mac**: the hints\n- Macbook (new): ignored\n- (Mac): ignored";
         assert_eq!(parse_packages(text, &names), vec![(0, "the tests".to_string()), (1, "the readme".to_string()), (0, "the hints".to_string())]);
+        // A name on a line of its own, with the package below it.
+        let text = "**Mac:** backend\n**Heimserver:**\n- the frontend\n  1. its tests\n\n**Mac (me):**\n\nThe docs, in\ntwo parts.\n\nThat is all.\n**Heimserver**:\n";
+        let titles = [(0, "backend"), (1, "the frontend; its tests"), (0, "The docs, in two parts.")];
+        assert_eq!(parse_packages(text, &names), titles.map(|(i, t)| (i, t.to_string())));
+    }
+
+    #[test]
+    fn a_name_with_a_bracket_is_not_the_name_before_it() {
+        let names = ["Mac", "Mac(work)"].map(str::to_string);
+        let text = "- Mac(work): deploy\n- Mac: docs\n- Mac (me): tests\n- mac(work) (me): x";
+        assert_eq!(parse_packages(text, &names), [(1, "deploy"), (0, "docs"), (0, "tests"), (1, "x")].map(|(i, t)| (i, t.to_string())));
+        let here = [("Mac", "Bro"), ("Mac(work)", "Macwork")];
+        assert_eq!(rename_owners("- Mac(work): deploy\n**Mac:**\n- docs", here.iter().copied()), "- Macwork: deploy\n**Bro:**\n- docs");
+    }
+
+    #[test]
+    fn an_agreement_with_a_condition_is_none() {
+        for text in [
+            "CONSENSUS (not yet, first the frontend has to go to Mac): I cannot do it.",
+            "**CONSENSUS** — once the tests are mine",
+            "CONSENSUS - I don\u{2019}t see who tests it\nx",
+        ] {
+            assert_eq!(parse_kind(text, "PROPOSAL", &KINDS), ("CRITIQUE".into(), text.into()));
+        }
+        assert_eq!(parse_kind("CONSENSUS (checked the interfaces)\nIf it fails, we see it.", "PROPOSAL", &KINDS).0, "CONSENSUS");
+        assert_eq!(parse_kind("SPLIT_WORK (not final)\n- Mac: x", "PROPOSAL", &KINDS).0, "SPLIT_WORK");
+    }
+
+    #[test]
+    fn the_last_message_divides_the_work_only_on_its_first_line() {
+        for split in ["SPLIT_WORK\n- Mac: x", "\n**SPLIT_WORK:**\n- Mac: x", "SPLIT_WORK (as agreed)\n- Mac: x", "SPLIT_WORK - Mac: x"] {
+            assert_eq!(last_split(split), Some(true), "{split}");
+        }
+        for unclear in ["Nothing was built. The plan:\n```\nSPLIT_WORK\n- Mac: x\n```", "Here is the split.\nSPLIT_WORK:\n- Mac: x", "Split work:\n- Mac: x"] {
+            assert_eq!(last_split(unclear), Some(false), "{unclear}");
+        }
+        for result in ["", "Nothing was built, because no SPLIT_WORK was agreed.", "The plan.\n- Mac: x"] {
+            assert_eq!(last_split(result), None, "{result}");
+        }
     }
 
     #[test]

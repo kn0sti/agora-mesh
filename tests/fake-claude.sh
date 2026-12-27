@@ -18,6 +18,8 @@
 #                    20 seconds, have started the daemon of $AGORA_HOME.called, and that of $AGORA_HOME.daemon
 #                    with `agora daemon`
 #   FAKE_WAITS=1     only passes, and divides the work when the room is about to close
+#   FAKE_LAST=TEXT   answers this when the room is about to close, or fails with a usage-limit error if it is "limit"
+#   FAKE_AGAIN=TEXT  answers this when it is asked whether that was a split, or for the names of peers in it
 #   FAKE_CRITIC=1    picks a hole whenever it is asked to be a proposal's critic
 #   FAKE_NOREPORT=1  answers a package with a tool call written as text, and reports when asked again
 #                    (after one more commit with FAKE_COMMIT=3)
@@ -52,6 +54,12 @@ while IFS= read -r line; do
   case "$line" in *"· HUMAN]"*) human=1 ;; esac
   # Says so once it has been told about a new shared-memory entry.
   case "$line" in *"[shared memory, new]"*) memory=" saw-memory-notice" ;; esac
+  case "$line" in
+    *"No work phase will start by itself"*)
+      if [ "${FAKE_LAST:-}" = limit ]; then limit; continue; fi
+      if [ -n "${FAKE_LAST:-}" ]; then answer "$FAKE_LAST"; continue; fi ;;
+    *"It is not clear whether this is to start work"*|*"Your split gives no peer a package"*) answer "${FAKE_AGAIN:-The plan once more.}"; continue ;;
+  esac
   # Agrees with everybody and waits for the work to begin, until the room is about to close.
   if [ "${FAKE_WAITS:-0}" = 1 ]; then
     case "$line" in

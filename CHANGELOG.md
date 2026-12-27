@@ -29,9 +29,11 @@ Notes for versions before 0.6.2 are on the [releases page](https://github.com/kn
 
 - **A room that agreed on the work closed without doing it.** This happened in about every third run with real sessions (Claude Haiku), and did not in the ten after the change. Four things caused it:
   - Each peer waited for the work phase, or for the name of its branch, while only a `SPLIT_WORK` that everybody agrees to starts it. The rules now say so. If a room is about to close without a split, the session that would write the result can divide the work instead, and the others are asked once more, with up to two more turns each.
-  - A split was not recognised if something stood behind a name, as in `- Laptop (branch docs): the readme`.
+  - A split was not recognised if something stood behind a name, as in `- Laptop (branch docs): the readme`, or if the package stood below it.
   - `SPLIT_WORK (revised)` on the first line was taken for a proposal, and other kinds with a remark behind them too.
   - A peer that had agreed to a plan took the split that followed for the go, and worked on a branch of its own. While a split stands, its turn now says that nobody works yet.
+- **What a human says while the peers agree on a split counts before the work starts.** `agora say` during a turn came too late for that turn, and the work could begin although nobody had answered it. Now each peer that had agreed answers once more, with at least one turn left for it.
+- An agreement with a condition on its first line, such as `CONSENSUS (once the tests are mine)`, is an objection and no longer starts the work.
 - **What a command of a session left running ends with the session, on Linux.** A command in the background whose shell had ended was not found by `agora panic`, `agora stop` and the end of a room, and could still commit and push. Now every session has an ID of its own (`AGORA_SESSION_ID`), and all that was started with it is ended. That includes what was meant to go on, with `nohup` for example. What runs in a terminal of its own, such as a window in `tmux`, is left alone, because it may be yours. On a Mac this is still not found.
 - **On Windows a session ends with everything it started.** Only the agent itself was ended, and a command that it was running went on. If the daemon dies, its sessions now end too.
 - A daemon that a command starts no longer ends when that command is stopped with Ctrl-C.
