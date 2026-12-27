@@ -384,12 +384,12 @@ pub fn words(id_a: &str, id_b: &str) -> String {
     [known, more].concat().join(" ")
 }
 
-/// Whether the words a human typed are the ones of this pair: all eight, or the
-/// four that an earlier version shows.
+/// Whether the words a human typed are the ones of this pair. All eight: the four
+/// that a version before 0.6.2 shows are too few.
 pub fn words_match(typed: &str, words: &str) -> bool {
     let typed: Vec<String> = typed.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect();
     let words: Vec<&str> = words.split(' ').collect();
-    (typed.len() == words.len() || typed.len() == OLD_WORDS) && typed.iter().zip(&words).all(|(a, b)| a == b)
+    typed.len() == words.len() && typed.iter().zip(&words).all(|(a, b)| a == b)
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -447,8 +447,8 @@ mod tests {
     fn typed_words_are_the_ones_of_the_pair() {
         let all = words("a", "b");
         let four = all.split(' ').take(4).collect::<Vec<_>>().join(" ");
-        assert!(words_match(&all, &all) && words_match(&all.to_uppercase().replace(' ', ", "), &all) && words_match(&four, &all));
-        for wrong in ["", "amber", &all[..all.len() - 1], &four[1..], &words("a", "c"), &format!("{four} babab")] {
+        assert!(words_match(&all, &all) && words_match(&all.to_uppercase().replace(' ', ", "), &all));
+        for wrong in ["", "amber", &four, &all[..all.len() - 1], &four[1..], &words("a", "c"), &format!("{four} babab")] {
             assert!(!words_match(wrong, &all), "{wrong}");
         }
     }

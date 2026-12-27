@@ -81,9 +81,13 @@ pub enum RoomState {
     Running,
     /// A peer sent NEED_HUMAN; holds the question.
     Paused(String),
-    /// The peers agreed on a split and wait for a human's go: who does what,
-    /// and the proposal in full.
-    Approval(String, String),
+    /// The peers agreed on a split and wait for a human's go: which one of this
+    /// room it is, who does what, and the proposal in full.
+    Approval {
+        number: u64,
+        split: String,
+        proposal: String,
+    },
     Closed(Result<String, String>),
 }
 
@@ -628,6 +632,8 @@ struct Opener {
     branches: Vec<Worked>,
     /// Where the branches of other rooms were when it began.
     earlier: Vec<String>,
+    /// How many agreed splits have waited for a human's go.
+    approvals: u64,
     started: std::time::Instant,
     /// Contributions and reports that arrived while our own session was busy.
     deferred: VecDeque<RoomEvent>,
@@ -770,6 +776,7 @@ pub async fn run_opener(
         plan: String::new(),
         branches: vec![],
         earlier: vec![],
+        approvals: 0,
         started,
         deferred: VecDeque::new(),
         cancel,
@@ -1414,7 +1421,9 @@ and where relevant information can be found. This one message needs no kind on t
         let me = self.me.clone();
         self.publish(&me, "HOLD", "The agreed split waits for a human's go.", None);
         // The sessions work by the proposal, so the human sees all of it.
-        let _ = self.state.send(RoomState::Approval(self.split_overview(), text::quoted(&self.plan, 20_000).trim_end().to_string()));
+        self.approvals += 1;
+        let number = self.approvals;
+        let _ = self.state.send(RoomState::Approval { number, split: self.split_overview(), proposal: text::quoted(&self.plan, 20_000).trim_end().to_string() });
         crate::daemon::event("room-paused", &format!("{}: the agreed split waits for a go (agora go {})", self.room_id, self.room_id));
         loop {
             let ev = match self.next_event(PAUSE_TIMEOUT).await {
@@ -1425,11 +1434,12 @@ and where relevant information can be found. This one message needs no kind on t
                 }
             };
             let (who, text, extra) = match ev {
-                Some(RoomEvent::Go(_)) => {
+                // One for an earlier split of this room is none for this one.
+                Some(RoomEvent::Go(n)) if n == number => {
                     let _ = self.state.send(RoomState::Running);
                     return Ok(Approval::Go);
                 }
-                Some(RoomEvent::Cancel(_)) => {
+                Some(RoomEvent::Cancel(n)) if n == number => {
                     let _ = self.state.send(RoomState::Running);
                     return Ok(Approval::Cancel);
                 }

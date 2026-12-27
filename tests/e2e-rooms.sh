@@ -175,6 +175,19 @@ a wait "$ROOM8C" > "$T/out8c4" 2>&1
 check "the go starts the work" 'grep -q "The work starts" "$T/out8c3" && grep -q "closed: work finished;" "$T/out8c4" && grep -q "Heimserver · DONE" "$LOG8C"'
 check "a room that is not waiting takes no go" '! a go "$ROOM8C" >/dev/null 2>&1'
 
+# The other side's human speaks after the split was shown here, and the peers agree again.
+(cd "$T/repoA" && a discuss "Build, but what" --with Heimserver --turns 3 --approve > "$T/out8f" 2>&1)
+ROOM8F="$(room_of "$T/out8f")"
+LOG8F="$T/a/rooms/$ROOM8F/log.md"
+b say "$ROOM8F" "Please do it another way" --turns 1 >/dev/null
+wait_for 20 '[ "$(grep -c "· HOLD\]" "$LOG8F")" = 2 ]'
+a go "$ROOM8F" > "$T/out8f2" 2>&1; code=$?
+sleep 1
+check "a go is not for a split that was agreed after the human looked" '[ "$code" != 0 ] && grep -q "nothing was started" "$T/out8f2" && grep -q "#1 Mac: backend" "$T/out8f2" && ! grep -q "· WORK\]" "$LOG8F"'
+a go "$ROOM8F" > "$T/out8f3" 2>&1
+a wait "$ROOM8F" > "$T/out8f4" 2>&1
+check "the next go is for the one that was shown then" 'grep -q "The work starts" "$T/out8f3" && grep -q "closed: work finished;" "$T/out8f4"'
+
 (cd "$T/repoA" && a discuss "Build, or not" --with Heimserver --turns 3 --approve > "$T/out8d" 2>&1)
 ROOM8D="$(room_of "$T/out8d")"
 a cancel "$ROOM8D" >/dev/null 2>&1

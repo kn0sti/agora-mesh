@@ -12,6 +12,11 @@ Notes for versions before 0.6.2 are on the [releases page](https://github.com/kn
 
 - **`agora panic` on the machine that opened a room also ends the sessions of the other machines in it.** Before, a session that was building a package there finished it first, for up to an hour and for a room that nobody follows any more. Now it ends at once, with its commands, and its machine writes into the log and the result of the room what git knows about the branch. Nothing in the clone is changed. Both machines need 0.8.0 for that. After `agora stop`, a logout or a lost link a package is still finished first.
 
+### Security
+
+- **`agora discuss --approve`:** `agora go` counts for the split you were shown. If the peers have agreed on another one meanwhile, nothing starts and the new one is shown. Before, the go started whatever split was waiting at that moment, and only its answer said which.
+- `agora approve <name> --words "<words>"` takes all eight words only. The four that a version before 0.6.2 shows were enough for it.
+
 ### Fixed
 
 - **A room that agreed on the work closed without doing it.** This happened in about every third run with real sessions (Claude Haiku), and did not in the ten after the change. Four things caused it:

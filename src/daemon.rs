@@ -85,6 +85,8 @@ pub struct Shared {
     harnesses: Mutex<HashMap<String, proto::Harness>>,
     /// What waits for this machine's human in rooms joined here.
     waiting: Mutex<HashMap<String, Waiting>>,
+    /// The split of each room opened here that a human was shown last; see `RoomState::Approval`.
+    shown_splits: Mutex<HashMap<String, u64>>,
     /// The rooms opened here in which packages are being built.
     progress: Mutex<HashMap<String, AtWork>>,
     /// The block list again, apart from the state, so that a message can be
@@ -127,6 +129,7 @@ impl Shared {
             capacity: Mutex::new(HashMap::new()),
             harnesses: Mutex::new(HashMap::new()),
             waiting: Mutex::new(HashMap::new()),
+            shown_splits: Mutex::new(HashMap::new()),
             progress: Mutex::new(HashMap::new()),
             activity: Mutex::new(HashMap::new()),
             secret,
@@ -1473,7 +1476,7 @@ fn command(shared: &Arc<Shared>, req: &Request) -> Result<String> {
             let asked = shared.pending.lock().unwrap().get(&name).map(|p| (p.id.clone(), p.network.clone()));
             let check = |id: &str| {
                 if words.is_some_and(|typed| !proto::words_match(typed, &proto::words(&shared.me, id))) {
-                    bail!("not approved: these are not the words of \"{name}\" (see `agora status`)");
+                    bail!("not approved: these are not the eight words of \"{name}\" (see `agora status`). A machine that shows only four has to be updated first");
                 }
                 Ok(())
             };
@@ -1803,7 +1806,7 @@ async fn waiting_command(shared: &Arc<Shared>, req: &Request) -> Result<String> 
             let id = arg("room")?;
             let state = shared.rooms.lock().unwrap().get(&id).and_then(|r| r.state.clone());
             match state {
-                Some(rx) => wait_room(&id, rx).await,
+                Some(rx) => wait_room(shared, &id, rx).await,
                 None => {
                     let dir = room::room_dir(&id);
                     std::fs::read_to_string(dir.join("closing.md"))
@@ -1828,7 +1831,7 @@ async fn waiting_command(shared: &Arc<Shared>, req: &Request) -> Result<String> 
             // If the room was waiting for this answer, return once it runs again,
             // so a following `agora wait` does not see the old question.
             if let Some(mut state) = state {
-                let paused = matches!(*state.borrow(), RoomState::Paused(_) | RoomState::Approval(..));
+                let paused = matches!(*state.borrow(), RoomState::Paused(_) | RoomState::Approval { .. });
                 if paused {
                     let _ = tokio::time::timeout(Duration::from_secs(3), state.changed()).await;
                 }
@@ -1859,9 +1862,19 @@ async fn waiting_command(shared: &Arc<Shared>, req: &Request) -> Result<String> 
             };
             let waiting = shared.waiting.lock().unwrap().get(&id).map(|w| (w.number, w.what.clone(), w.task));
             // What the go is for goes into the answer, so that nobody has to guess it.
-            let split = state.as_ref().and_then(|s| if let RoomState::Approval(split, _) = &*s.borrow() { Some(split.clone()) } else { None });
+            let split = state
+                .as_ref()
+                .and_then(|s| if let RoomState::Approval { number, split, proposal } = &*s.borrow() { Some((*number, split.clone(), proposal.clone())) } else { None });
+            // Peers can agree on another split meanwhile, for example because a human said something on another machine.
+            if let (true, Some((number, split, proposal))) = (go, &split)
+                && shared.shown_splits.lock().unwrap().insert(id.clone(), *number) != Some(*number)
+            {
+                bail!(
+                    "nothing was started: the split that waits is not the one you were shown last. It is now:\n{split}\n\nThe proposal in full:\n{proposal}\n\nIf you agree to this one, run `agora go {id}` again"
+                );
+            }
             let waits = match &state {
-                Some(state) => (split.is_some() || (!go && matches!(*state.borrow(), RoomState::Paused(_)))).then_some(0),
+                Some(state) => split.as_ref().map(|(number, ..)| *number).or((!go && matches!(*state.borrow(), RoomState::Paused(_))).then_some(0)),
                 None => waiting.as_ref().map(|(number, ..)| *number),
             };
             let Some(number) = waits else {
@@ -1875,7 +1888,7 @@ async fn waiting_command(shared: &Arc<Shared>, req: &Request) -> Result<String> 
                 let _ = tokio::time::timeout(Duration::from_secs(3), state.changed()).await;
             }
             Ok(match (go, opened) {
-                (true, true) => format!("The work starts. `agora wait {id}` prints the result. The split:\n{}", split.unwrap_or_default()),
+                (true, true) => format!("The work starts. `agora wait {id}` prints the result. The split:\n{}", split.map(|(_, split, _)| split).unwrap_or_default()),
                 (true, false) => format!("Started on this machine: {}", waiting.map(|(_, what, _)| what).unwrap_or_default()),
                 (false, true) => format!("The room closes without the work. `agora wait {id}` prints what was agreed."),
                 (false, false) => "Refused. The room is told.".to_string(),
@@ -1895,7 +1908,7 @@ fn count_human_entries(log: &str) -> usize {
 }
 
 /// Waits until a room opened here pauses for a human or closes.
-async fn wait_room(id: &str, mut rx: watch::Receiver<RoomState>) -> Result<String> {
+async fn wait_room(shared: &Shared, id: &str, mut rx: watch::Receiver<RoomState>) -> Result<String> {
     loop {
         let state = rx.borrow_and_update().clone();
         match state {
@@ -1909,7 +1922,8 @@ async fn wait_room(id: &str, mut rx: watch::Receiver<RoomState>) -> Result<Strin
                     "[room {id} is paused: a human has to decide]\n{question}\n\nAnswer with `agora say {id} \"<answer>\"` (add `--turns N` to grant more turns), then run `agora wait {id}` for the result."
                 ));
             }
-            RoomState::Approval(split, proposal) => {
+            RoomState::Approval { number, split, proposal } => {
+                shared.shown_splits.lock().unwrap().insert(id.to_string(), number);
                 return Ok(format!(
                     "[room {id} waits for your go: the peers agreed on this split]\n{split}\n\nThe proposal in full:\n{proposal}\n\n`agora go {id}` starts the work as agreed. `agora say {id} \"<what to change>\"` sends it back to the peers. \
 `agora cancel {id}` closes the room without the work. Then run `agora wait {id}` for the result."
@@ -2017,7 +2031,7 @@ async fn discuss(shared: &Arc<Shared>, req: &Request) -> Result<String> {
         sh.rooms.lock().unwrap().remove(&rid);
         sh.announce_rooms();
     });
-    wait_room(&id, state_rx).await
+    wait_room(shared, &id, state_rx).await
 }
 
 /// The model a command names for the sessions it starts, if any.
@@ -2116,10 +2130,11 @@ fn rooms(shared: &Shared, only: Option<&str>) -> String {
     let waiting = shared.waiting.lock().unwrap();
     for (id, r) in shared.rooms.lock().unwrap().iter().filter(|(id, _)| only.is_none_or(|o| o == id.as_str())) {
         out.push_str(&format!("room {id}  {}  {}\n", r.role, text::one_line(&r.topic, 200)));
-        if let Some(RoomState::Approval(split, proposal)) = r.state.as_ref().map(|s| s.borrow().clone()) {
+        if let Some(RoomState::Approval { number, split, proposal }) = r.state.as_ref().map(|s| s.borrow().clone()) {
             out.push_str(&format!("    the agreed split waits for your go  (agora go {id})\n{}", text::quoted(&split, shown)));
             if only.is_some() {
                 out.push_str(&format!("    the proposal in full\n{proposal}\n"));
+                shared.shown_splits.lock().unwrap().insert(id.clone(), number);
             }
         }
         if let Some(w) = waiting.get(id) {
@@ -2400,7 +2415,7 @@ mod peer_tests {
         assert!(member(&shared, &id(3)).is_none());
         assert_eq!(lists(&mut to_mac), [(vec!["Heimserver".to_string(), "Mac".to_string()], 10)]);
         // It is a member again only when a human on this machine says so, and with the words it has if any are given.
-        assert!(command(&shared, &request("approve", &[("name", "Laptop"), ("words", "amber anchor apple arrow")])).unwrap_err().to_string().contains("not the words"));
+        assert!(command(&shared, &request("approve", &[("name", "Laptop"), ("words", "amber anchor apple arrow")])).unwrap_err().to_string().contains("not the eight words"));
         command(&shared, &request("approve", &[("name", "Laptop"), ("rights", "read")])).unwrap();
         assert_eq!(member(&shared, &id(3)).unwrap().rights, "read");
         assert_eq!(command(&shared, &request("approve", &[("name", "Laptop")])).unwrap_err().to_string(), "no join request from \"Laptop\" (see `agora status`)");
@@ -2552,17 +2567,22 @@ mod peer_tests {
         let _home = Home::new();
         let shared = daemon("full").await;
         let (tx, mut rx) = mpsc::channel(4);
-        let (state_tx, state) = watch::channel(RoomState::Approval("#1 Mac: backend".into(), "      | - Mac: backend".into()));
+        let waits = |number, what: &str| RoomState::Approval { number, split: format!("#1 Mac: {what}"), proposal: format!("      | - Mac: {what}") };
+        let (state_tx, state) = watch::channel(waits(1, "backend"));
         let (cancel, _cancelled) = watch::channel(None);
         shared.rooms.lock().unwrap().insert("aa11".into(), RoomHandle { topic: "Plan".into(), role: "opened", tx, state: Some(state), cancel, from: None });
         let all = command(&shared, &request("rooms", &[("room", "aa11")])).unwrap();
         assert!(all.contains("| #1 Mac: backend") && all.contains("the proposal in full\n      | - Mac: backend"), "{all}");
         let go = request("go", &[("room", "aa11")]);
+        // The peers have agreed on another one since: the go is not for that, and the answer shows it.
+        state_tx.send(waits(2, "everything")).unwrap();
+        let refused = waiting_command(&shared, &go).await.unwrap_err().to_string();
+        assert!(refused.starts_with("nothing was started") && refused.contains("#1 Mac: everything") && rx.try_recv().is_err(), "{refused}");
         let (answer, _) = tokio::join!(waiting_command(&shared, &go), async {
-            assert!(matches!(rx.recv().await, Some(RoomEvent::Go(_))));
+            assert!(matches!(rx.recv().await, Some(RoomEvent::Go(2))));
             state_tx.send(RoomState::Running).unwrap();
         });
-        assert!(answer.unwrap().ends_with("The split:\n#1 Mac: backend"));
+        assert!(answer.unwrap().ends_with("The split:\n#1 Mac: everything"));
         assert!(waiting_command(&shared, &go).await.is_err());
     }
 
@@ -2628,7 +2648,7 @@ mod peer_tests {
         // Words that were typed have to be the right ones.
         let words = proto::words(&id(1), &id(4));
         let wrong = proto::words(&id(1), &id(5));
-        assert!(command(&shared, &request("approve", &[("name", "Desktop"), ("words", &wrong)])).unwrap_err().to_string().contains("not the words"));
+        assert!(command(&shared, &request("approve", &[("name", "Desktop"), ("words", &wrong)])).unwrap_err().to_string().contains("not the eight words"));
         assert!(command(&shared, &request("approve", &[("name", "Desktop"), ("words", &words)])).unwrap().contains(&words));
         assert!(member(&shared, &id(4)).is_some());
         // Only so many requests wait.
