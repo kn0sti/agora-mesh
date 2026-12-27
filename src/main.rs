@@ -244,7 +244,11 @@ enum Cmd {
         turns: String,
     },
     /// Let the work start: the split a room you opened agreed on, or the package or task that waits on this machine
-    Go { room: String },
+    Go {
+        room: String,
+        /// The code that `agora rooms <room>`, `agora discuss` and `agora wait` show with what waits; without it you are shown that, and nothing starts
+        code: Option<String>,
+    },
     /// End a room that waits for you without the work, or refuse the package or task that waits on this machine
     Cancel { room: String },
     /// Follow a room's log
@@ -401,7 +405,7 @@ fn main() -> Result<()> {
         Cmd::Harness { action } => harness_cmd(action.unwrap_or(HarnessCmd::List)),
         Cmd::Wait { room } => call("wait", &[("room", room)]),
         Cmd::Trust { name, level, rights, work } => call("trust", &[("name", name), ("level", level), ("rights", rights), ("work", work)]),
-        Cmd::Go { room } => call("go", &[("room", room)]),
+        Cmd::Go { room, code } => call("go", &[("room", room), ("code", code.unwrap_or_default())]),
         Cmd::Cancel { room } => call("cancel", &[("room", room)]),
         Cmd::Rooms { room } => call("rooms", &[("room", room.unwrap_or_default())]),
         Cmd::Accept { room } => call("accept", &[("room", room)]),

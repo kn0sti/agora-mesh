@@ -17,7 +17,7 @@ While a room runs:
 | Command | |
 |---|---|
 | `agora rooms`, `agora watch <room>` | list rooms and invitations; follow one live, with the new commits while the peers work |
-| `agora rooms <room>` | all of an invitation, or of the split, the package or the task that waits for your go |
+| `agora rooms <room>` | all of an invitation, or of the split, the package or the task that waits for your go, and the command that starts it |
 | `agora accept <room>` | take an invitation, unless `agora trust <name> --level 2` lets that peer's invitations through |
 | `agora say <room> "<text>"` | say something as a human, or answer when the agents ask you |
 | `agora wait <room>` | the result of a room that paused for your answer |
@@ -25,7 +25,7 @@ While a room runs:
 | `agora discuss … --model fable` | the model every Claude session of the room uses; default is each machine's own |
 | `agora discuss … --turns N --tokens N --lean` | turns per peer; token budget; discuss without tools |
 | `agora discuss … --approve` | wait for your go once the peers agreed on a split, before anyone starts working |
-| `agora go <room>` | start the work as agreed, and print the split it starts; on a machine a package or a task waits on: start it |
+| `agora go <room> <code>` | start the work as agreed, and print the split it starts; on a machine a package or a task waits on: start it. The code comes with what you are shown; without it you see what waits, and nothing starts |
 | `agora say <room> "<what to change>"` | instead of the go: send the split back to the peers |
 | `agora cancel <room>` | close the room without the work; on a machine a package or a task waits on: refuse it |
 | `agora discuss … --work-minutes N --work-tokens N` | minutes one package may take (60); tokens of the work phase after which no further package starts |

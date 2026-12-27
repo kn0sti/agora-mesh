@@ -14,7 +14,7 @@ Notes for versions before 0.6.2 are on the [releases page](https://github.com/kn
 
 ### Security
 
-- **`agora discuss --approve`:** `agora go` counts for the split you were shown. If the peers have agreed on another one meanwhile, nothing starts and the new one is shown. Before, the go started whatever split was waiting at that moment, and only its answer said which.
+- **`agora go <room> <code>`:** a go names what it is for. The code is shown with the split, the package or the task, by `agora discuss`, `agora wait` and `agora rooms <room>`. If something else waits by then, or you leave the code out, nothing starts, and you see what waits. Before, the go started whatever was waiting at that moment, and only its answer said what. The proposal in front of a go is now shown in full, however long it is; it was cut after 20,000 characters.
 - **The rights `talk` and `read`:** a message of a peer could bring the content of a file into such a session that these rights do not give it, and so could a message in a lean room, in a discussion with `--approve` or in one with `--work ask`. Claude Code puts files that a message names before the model by itself, which is now turned off for these sessions.
 - `agora approve <name> --words "<words>"` takes all eight words only. The four that a version before 0.6.2 shows were enough for it.
 

@@ -56,8 +56,7 @@ struct PendingJoin {
 
 /// A package or a task that waits for `agora go` on this machine.
 struct Waiting {
-    /// A go is for what the human saw. It carries this number, so that it does
-    /// not count for whatever waits next.
+    /// See `room::new_go`.
     number: u64,
     what: String,
     /// All the session will be told besides, for `agora rooms`.
@@ -85,8 +84,6 @@ pub struct Shared {
     harnesses: Mutex<HashMap<String, proto::Harness>>,
     /// What waits for this machine's human in rooms joined here.
     waiting: Mutex<HashMap<String, Waiting>>,
-    /// The split of each room opened here that a human was shown last; see `RoomState::Approval`.
-    shown_splits: Mutex<HashMap<String, u64>>,
     /// The rooms opened here in which packages are being built.
     progress: Mutex<HashMap<String, AtWork>>,
     /// The block list again, apart from the state, so that a message can be
@@ -129,7 +126,6 @@ impl Shared {
             capacity: Mutex::new(HashMap::new()),
             harnesses: Mutex::new(HashMap::new()),
             waiting: Mutex::new(HashMap::new()),
-            shown_splits: Mutex::new(HashMap::new()),
             progress: Mutex::new(HashMap::new()),
             activity: Mutex::new(HashMap::new()),
             secret,
@@ -184,12 +180,11 @@ impl Shared {
 
     /// Something from a peer waits for this machine's human in a room. Returns its number.
     pub fn wait_for_go(&self, room: &str, from: &str, what: &str, details: &str, task: bool) -> u64 {
-        static NUMBER: AtomicU64 = AtomicU64::new(1);
-        let number = NUMBER.fetch_add(1, Ordering::Relaxed);
+        let number = room::new_go();
         let waiting = Waiting { number, what: what.to_string(), details: details.to_string(), task };
         self.waiting.lock().unwrap().insert(room.to_string(), waiting);
         let what = if self.may_speak_up(from) { text::one_line(what, 200) } else { format!("work from {}", self.name_of(from)) };
-        self.peer_event(from, "work-waiting", &format!("{room}: {what} waits for a go on this machine (agora rooms {room} shows all of it, agora go {room} starts it)"));
+        self.peer_event(from, "work-waiting", &format!("{room}: {what} waits for a go on this machine (agora rooms {room} shows all of it and how to start it)"));
         number
     }
 
@@ -1806,7 +1801,7 @@ async fn waiting_command(shared: &Arc<Shared>, req: &Request) -> Result<String> 
             let id = arg("room")?;
             let state = shared.rooms.lock().unwrap().get(&id).and_then(|r| r.state.clone());
             match state {
-                Some(rx) => wait_room(shared, &id, rx).await,
+                Some(rx) => wait_room(&id, rx).await,
                 None => {
                     let dir = room::room_dir(&id);
                     std::fs::read_to_string(dir.join("closing.md"))
@@ -1860,27 +1855,26 @@ async fn waiting_command(shared: &Arc<Shared>, req: &Request) -> Result<String> 
                 let room = rooms.get(&id).ok_or_else(|| anyhow!("no running room {id}"))?;
                 (room.tx.clone(), room.state.clone(), room.role == "opened")
             };
-            let waiting = shared.waiting.lock().unwrap().get(&id).map(|w| (w.number, w.what.clone(), w.task));
-            // What the go is for goes into the answer, so that nobody has to guess it.
-            let split = state
-                .as_ref()
-                .and_then(|s| if let RoomState::Approval { number, split, proposal } = &*s.borrow() { Some((*number, split.clone(), proposal.clone())) } else { None });
-            // Peers can agree on another split meanwhile, for example because a human said something on another machine.
-            if let (true, Some((number, split, proposal))) = (go, &split)
-                && shared.shown_splits.lock().unwrap().insert(id.clone(), *number) != Some(*number)
-            {
-                bail!(
-                    "nothing was started: the split that waits is not the one you were shown last. It is now:\n{split}\n\nThe proposal in full:\n{proposal}\n\nIf you agree to this one, run `agora go {id}` again"
-                );
-            }
-            let waits = match &state {
-                Some(state) => split.as_ref().map(|(number, ..)| *number).or((!go && matches!(*state.borrow(), RoomState::Paused(_))).then_some(0)),
-                None => waiting.as_ref().map(|(number, ..)| *number),
+            // What waits: its number, what it is, and all there is to read about it. What the go is for goes into the answer too.
+            let waiting = match &state {
+                Some(state) => match &*state.borrow() {
+                    RoomState::Approval { number, split, proposal } => Some((*number, split.clone(), format!("\nThe proposal in full:\n{proposal}"))),
+                    RoomState::Paused(_) if !go => Some((0, String::new(), String::new())),
+                    _ => None,
+                },
+                None => shared.waiting.lock().unwrap().get(&id).map(|w| (w.number, w.what.clone(), text::quoted(&w.details, usize::MAX))),
             };
-            let Some(number) = waits else {
+            let Some((number, what, details)) = waiting else {
                 bail!("room {id} is not waiting for {}", if go { "a go" } else { "a human" });
             };
-            if go && waiting.as_ref().is_some_and(|(_, _, task)| *task) && shared.working_rooms() >= MAX_ROOMS {
+            // Something else can wait by now than what a human has seen, and nobody knows what of an answer was read.
+            let named = req.args.get("code").map_or("", String::as_str);
+            if go && named != room::go_code(number) {
+                let why = if named.is_empty() { "a go names the code of what it starts".to_string() } else { format!("what waits has another code than {named}") };
+                bail!("nothing was started: {why}. This waits:\n{what}\n{}\n\nIf you agree to it, run `agora go {id} {}`", details.trim_end(), room::go_code(number));
+            }
+            let task = shared.waiting.lock().unwrap().get(&id).is_some_and(|w| w.task);
+            if go && task && shared.working_rooms() >= MAX_ROOMS {
                 bail!("already in {MAX_ROOMS} rooms; the task can start when one of them has closed");
             }
             tx.try_send(if go { RoomEvent::Go(number) } else { RoomEvent::Cancel(number) }).map_err(|_| anyhow!("the room is not taking messages right now"))?;
@@ -1888,8 +1882,8 @@ async fn waiting_command(shared: &Arc<Shared>, req: &Request) -> Result<String> 
                 let _ = tokio::time::timeout(Duration::from_secs(3), state.changed()).await;
             }
             Ok(match (go, opened) {
-                (true, true) => format!("The work starts. `agora wait {id}` prints the result. The split:\n{}", split.map(|(_, split, _)| split).unwrap_or_default()),
-                (true, false) => format!("Started on this machine: {}", waiting.map(|(_, what, _)| what).unwrap_or_default()),
+                (true, true) => format!("The work starts. `agora wait {id}` prints the result. The split:\n{what}"),
+                (true, false) => format!("Started on this machine: {what}"),
                 (false, true) => format!("The room closes without the work. `agora wait {id}` prints what was agreed."),
                 (false, false) => "Refused. The room is told.".to_string(),
             })
@@ -1908,7 +1902,7 @@ fn count_human_entries(log: &str) -> usize {
 }
 
 /// Waits until a room opened here pauses for a human or closes.
-async fn wait_room(shared: &Shared, id: &str, mut rx: watch::Receiver<RoomState>) -> Result<String> {
+async fn wait_room(id: &str, mut rx: watch::Receiver<RoomState>) -> Result<String> {
     loop {
         let state = rx.borrow_and_update().clone();
         match state {
@@ -1923,10 +1917,10 @@ async fn wait_room(shared: &Shared, id: &str, mut rx: watch::Receiver<RoomState>
                 ));
             }
             RoomState::Approval { number, split, proposal } => {
-                shared.shown_splits.lock().unwrap().insert(id.to_string(), number);
                 return Ok(format!(
-                    "[room {id} waits for your go: the peers agreed on this split]\n{split}\n\nThe proposal in full:\n{proposal}\n\n`agora go {id}` starts the work as agreed. `agora say {id} \"<what to change>\"` sends it back to the peers. \
-`agora cancel {id}` closes the room without the work. Then run `agora wait {id}` for the result."
+                    "[room {id} waits for your go: the peers agreed on this split]\n{split}\n\nThe proposal in full:\n{proposal}\n\n`agora go {id} {}` starts the work as agreed. `agora say {id} \"<what to change>\"` sends it back to the peers. \
+`agora cancel {id}` closes the room without the work. Then run `agora wait {id}` for the result.",
+                    room::go_code(number)
                 ));
             }
             RoomState::Closed(Ok(text)) => return Ok(text),
@@ -2031,7 +2025,7 @@ async fn discuss(shared: &Arc<Shared>, req: &Request) -> Result<String> {
         sh.rooms.lock().unwrap().remove(&rid);
         sh.announce_rooms();
     });
-    wait_room(shared, &id, state_rx).await
+    wait_room(&id, state_rx).await
 }
 
 /// The model a command names for the sessions it starts, if any.
@@ -2130,15 +2124,16 @@ fn rooms(shared: &Shared, only: Option<&str>) -> String {
     let waiting = shared.waiting.lock().unwrap();
     for (id, r) in shared.rooms.lock().unwrap().iter().filter(|(id, _)| only.is_none_or(|o| o == id.as_str())) {
         out.push_str(&format!("room {id}  {}  {}\n", r.role, text::one_line(&r.topic, 200)));
+        // The code is there only where all of it is.
+        let how = |number: u64| if only.is_some() { format!("agora go {id} {}", room::go_code(number)) } else { format!("agora rooms {id} shows all of it and how to start it") };
         if let Some(RoomState::Approval { number, split, proposal }) = r.state.as_ref().map(|s| s.borrow().clone()) {
-            out.push_str(&format!("    the agreed split waits for your go  (agora go {id})\n{}", text::quoted(&split, shown)));
+            out.push_str(&format!("    the agreed split waits for your go  ({}, or agora cancel {id})\n{}", how(number), text::quoted(&split, shown)));
             if only.is_some() {
                 out.push_str(&format!("    the proposal in full\n{proposal}\n"));
-                shared.shown_splits.lock().unwrap().insert(id.clone(), number);
             }
         }
         if let Some(w) = waiting.get(id) {
-            out.push_str(&format!("    {} waits for your go  (agora go {id}, or agora cancel {id})\n", w.what));
+            out.push_str(&format!("    {} waits for your go  ({}, or agora cancel {id})\n", w.what, how(w.number)));
             if !w.details.is_empty() {
                 out.push_str(&text::quoted(&w.details, shown));
             }
@@ -2557,33 +2552,71 @@ mod peer_tests {
             let (cancel, _) = watch::channel(None);
             shared.rooms.lock().unwrap().insert(format!("dd{n}"), RoomHandle { topic: String::new(), role: "opened", tx: tx.clone(), state: None, cancel, from: None });
         }
-        assert!(waiting_command(&shared, &request("go", &[("room", "aa0")])).await.unwrap_err().to_string().contains("already in 2 rooms"));
+        let code = room::go_code(shared.waiting_in("aa0").unwrap().0);
+        let go = request("go", &[("room", "aa0"), ("code", &code)]);
+        assert!(waiting_command(&shared, &go).await.unwrap_err().to_string().contains("already in 2 rooms"));
         shared.rooms.lock().unwrap().remove("dd0");
-        assert!(waiting_command(&shared, &request("go", &[("room", "aa0")])).await.unwrap().contains("a task from \"Laptop\""));
+        assert!(waiting_command(&shared, &go).await.unwrap().contains("a task from \"Laptop\""));
+    }
+
+    /// The code in the command that a text tells the human to run.
+    fn code_in(text: &str) -> String {
+        text.split_once("agora go aa11 ").map(|(_, rest)| rest.chars().take_while(char::is_ascii_alphanumeric).collect()).unwrap_or_default()
     }
 
     #[tokio::test]
-    async fn the_split_a_go_is_for_is_shown() {
+    async fn a_go_is_for_the_split_it_was_shown_with() {
         let _home = Home::new();
         let shared = daemon("full").await;
         let (tx, mut rx) = mpsc::channel(4);
         let waits = |number, what: &str| RoomState::Approval { number, split: format!("#1 Mac: {what}"), proposal: format!("      | - Mac: {what}") };
-        let (state_tx, state) = watch::channel(waits(1, "backend"));
+        let (state_tx, state) = watch::channel(waits(0xa1, "backend"));
         let (cancel, _cancelled) = watch::channel(None);
         shared.rooms.lock().unwrap().insert("aa11".into(), RoomHandle { topic: "Plan".into(), role: "opened", tx, state: Some(state), cancel, from: None });
+        let go = async |code: &str| waiting_command(&shared, &request("go", &[("room", "aa11"), ("code", code)])).await;
+        // Where not all of it is there to be read, no command starts it.
+        let list = command(&shared, &request("rooms", &[])).unwrap();
+        assert!(list.contains("| #1 Mac: backend") && list.contains("agora rooms aa11 shows all of it") && code_in(&list).is_empty(), "{list}");
         let all = command(&shared, &request("rooms", &[("room", "aa11")])).unwrap();
         assert!(all.contains("| #1 Mac: backend") && all.contains("the proposal in full\n      | - Mac: backend"), "{all}");
-        let go = request("go", &[("room", "aa11")]);
-        // The peers have agreed on another one since: the go is not for that, and the answer shows it.
-        state_tx.send(waits(2, "everything")).unwrap();
-        let refused = waiting_command(&shared, &go).await.unwrap_err().to_string();
-        assert!(refused.starts_with("nothing was started") && refused.contains("#1 Mac: everything") && rx.try_recv().is_err(), "{refused}");
-        let (answer, _) = tokio::join!(waiting_command(&shared, &go), async {
-            assert!(matches!(rx.recv().await, Some(RoomEvent::Go(2))));
+        assert_eq!(code_in(&all), "0000a1");
+        // The peers have agreed on another one since. A command that waited has got it, but nobody saw its answer.
+        state_tx.send(waits(0xb2, "everything")).unwrap();
+        assert_eq!(code_in(&waiting_command(&shared, &request("wait", &[("room", "aa11")])).await.unwrap()), "0000b2");
+        for code in ["0000a1", "", "2", "b2"] {
+            let refused = go(code).await.unwrap_err().to_string();
+            assert!(refused.starts_with("nothing was started") && refused.contains("#1 Mac: everything") && refused.contains("| - Mac: everything"), "{refused}");
+            assert_eq!(code_in(&refused), "0000b2");
+        }
+        assert!(rx.try_recv().is_err());
+        let (answer, _) = tokio::join!(go("0000b2"), async {
+            assert!(matches!(rx.recv().await, Some(RoomEvent::Go(0xb2))));
             state_tx.send(RoomState::Running).unwrap();
         });
         assert!(answer.unwrap().ends_with("The split:\n#1 Mac: everything"));
-        assert!(waiting_command(&shared, &go).await.is_err());
+        assert!(go("0000b2").await.unwrap_err().to_string().contains("is not waiting for a go"));
+    }
+
+    #[tokio::test]
+    async fn a_go_is_for_the_package_it_was_shown_with() {
+        let _home = Home::new();
+        let shared = daemon("full").await;
+        let (tx, mut rx) = mpsc::channel(4);
+        let (cancel, _cancelled) = watch::channel(None);
+        shared.rooms.lock().unwrap().insert("aa11".into(), RoomHandle { topic: "Plan".into(), role: "joined", tx, state: None, cancel, from: Some(id(2)) });
+        let go = async |code: &str| waiting_command(&shared, &request("go", &[("room", "aa11"), ("code", code)])).await;
+        let first = shared.wait_for_go("aa11", &id(2), "package #1 \"fix a typo\"", "The plan", false);
+        let code = code_in(&command(&shared, &request("rooms", &[("room", "aa11")])).unwrap());
+        assert!(go(&code).await.unwrap().ends_with("package #1 \"fix a typo\""));
+        assert!(matches!(rx.try_recv(), Ok(RoomEvent::Go(n)) if n == first));
+        // The next one waits. Neither the same command again nor one without a code starts it.
+        let second = shared.wait_for_go("aa11", &id(2), "package #2 \"delete the backups\"", "All of them", false);
+        for code in [code.as_str(), ""] {
+            let refused = go(code).await.unwrap_err().to_string();
+            assert!(refused.contains("package #2 \"delete the backups\"") && refused.contains("| All of them") && rx.try_recv().is_err(), "{refused}");
+            assert_eq!(code_in(&refused), room::go_code(second));
+        }
+        assert!(!command(&shared, &request("rooms", &[])).unwrap().contains(&room::go_code(second)));
     }
 
     #[tokio::test]

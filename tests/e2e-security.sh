@@ -98,7 +98,12 @@ b trust Mac --level 2 --work ask >/dev/null
 a delegate "Tidy the notes" --with Heimserver --project none > "$T/task" 2>&1 & job=$!
 check "a task of such a peer waits, and no session has started" 'wait_for 20 "b rooms | grep -q \"a task from .Mac. waits for your go\"" && [ ! -f "$T/b/fake-args.log" ]'
 check "the human can read what it asks for" 'b rooms | grep -q "| Tidy the notes"'
-b go "$(b rooms | sed -n 's/^room \([a-z0-9]*\) .*/\1/p')" >/dev/null
+ROOM="$(b rooms | sed -n 's/^room \([a-z0-9]*\) .*/\1/p')"
+b go "$ROOM" > "$T/nogo" 2>&1
+check "a go without the code shows what waits, and starts nothing" 'grep -q "nothing was started" "$T/nogo" && grep -q "| Tidy the notes" "$T/nogo" && [ ! -f "$T/b/fake-args.log" ]'
+# The command to run, as it is shown.
+go_with_code() { b rooms "$1" | sed -n 's/.*agora \(go [a-z0-9]* [0-9a-f]\{6\}\).*/\1/p'; }
+b $(go_with_code "$ROOM") >/dev/null
 wait "$job"
 check "the go starts it, and the report arrives" 'grep -q "Did the task" "$T/task" && tail -1 "$T/b/fake-args.log" | grep -q -- "--permission-mode auto"'
 a delegate "Tidy the notes" --with Heimserver --project none > "$T/refused" 2>&1 & job=$!
@@ -108,9 +113,9 @@ wait "$job"
 check "a task that is refused is not started, and the peer is told" 'grep -q "a human on Heimserver refused the task" "$T/refused" && [ "$(grep -c . "$T/b/fake-args.log")" = 1 ]'
 a delegate "Tidy the notes" --with Heimserver --project none > "$T/stopped" 2>&1 & job=$!
 wait_for 20 'b rooms | grep -q "waits for your go"'
-ROOM="$(b rooms | sed -n 's/^room \([a-z0-9]*\) .*/\1/p')"
+GO="$(go_with_code "$(b rooms | sed -n 's/^room \([a-z0-9]*\) .*/\1/p')")"
 a panic >/dev/null; wait "$job"
-check "a task that its sender stopped waits no more and cannot be started" 'wait_for 10 "! b rooms | grep -q \"waits for your go\"" && ! b go "$ROOM" >/dev/null 2>&1 && [ "$(grep -c . "$T/b/fake-args.log")" = 1 ]'
+check "a task that its sender stopped waits no more and cannot be started" 'wait_for 10 "! b rooms | grep -q \"waits for your go\"" && [ -n "$GO" ] && ! b $GO >/dev/null 2>&1 && [ "$(grep -c . "$T/b/fake-args.log")" = 1 ]'
 for n in 1 2; do a delegate "Task $n" --with Heimserver --project none >/dev/null 2>&1 & done
 check "two tasks wait at once" 'wait_for 20 "[ \"\$(b rooms | grep -c \"waits for your go\")\" = 2 ]"'
 a ask "What is the deadline?" --with Heimserver --project none > "$T/question" 2>&1

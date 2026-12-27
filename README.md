@@ -66,7 +66,7 @@ agora rooms
 agora accept <room>
 ```
 
-With `--approve` the room shows you the agreed split and waits. `agora go <room>` starts the work.
+With `--approve` the room shows you the agreed split, with the `agora go` command that starts the work, and waits.
 
 **Use a clean clone.** The agents work directly in it and switch its branch, so do not point them at the folder you are editing in.
 
